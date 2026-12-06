@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/kube-migrate/kube-migrate/pkg/scanner"
 	"github.com/spf13/cobra"
 )
 
@@ -40,6 +41,30 @@ Examples:
 
   # Open local UI
   kube-migrate ui`,
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		return applyConfigDefaults(cmd)
+	},
+}
+
+func applyConfigDefaults(cmd *cobra.Command) error {
+	cfg, err := scanner.LoadConfig()
+	if err != nil {
+		return err
+	}
+	if !cmd.Flags().Changed("namespace") && cfg.Namespace != "" {
+		namespace = cfg.Namespace
+	}
+	if f := cmd.Flags().Lookup("target"); f != nil && !f.Changed && cfg.Target != "" {
+		if err := f.Value.Set(cfg.Target); err != nil {
+			return err
+		}
+	}
+	if f := cmd.Flags().Lookup("output-dir"); f != nil && !f.Changed && cfg.OutputDir != "" {
+		if err := f.Value.Set(cfg.OutputDir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func Execute() {

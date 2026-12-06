@@ -1,0 +1,157 @@
+package cmd
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+)
+
+func resetCmdState(t *testing.T) {
+	t.Helper()
+	kubeconfig = ""
+	kubecontext = ""
+	namespace = ""
+	outputFormat = "table"
+	analyzeTarget = ""
+	migrateTarget = ""
+	migrateOutputDir = "./migration"
+	for _, c := range []*cobra.Command{rootCmd, scanCmd, analyzeCmd, migrateCmd, uiCmd} {
+		c.Flags().VisitAll(func(f *pflag.Flag) {
+			f.Changed = false
+		})
+	}
+}
+
+func setupMockClusterAndCwd(t *testing.T, cfgYAML string) (string, string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/apis/networking.k8s.io/v1/ingresses":
+			_, _ = w.Write([]byte(`{"apiVersion":"networking.k8s.io/v1","kind":"IngressList","items":[{"metadata":{"name":"app-all","namespace":"default"},"spec":{"rules":[{"host":"all.example.com"}]}}]}`))
+		case "/apis/networking.k8s.io/v1/namespaces/prod/ingresses":
+			_, _ = w.Write([]byte(`{"apiVersion":"networking.k8s.io/v1","kind":"IngressList","items":[{"metadata":{"name":"app-prod","namespace":"prod","annotations":{"nginx.ingress.kubernetes.io/ssl-redirect":"true"}},"spec":{"rules":[{"host":"prod.example.com","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"svc","port":{"number":80}}}}]}}]}}]}`))
+		default:
+			if strings.HasSuffix(r.URL.Path, "/deployments") {
+				_, _ = w.Write([]byte(`{"apiVersion":"apps/v1","kind":"DeploymentList","items":[]}`))
+				return
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(orig)
+	})
+
+	if cfgYAML != "" {
+		if err := os.WriteFile(filepath.Join(dir, ".kube-migrate.yaml"), []byte(cfgYAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	kcPath := filepath.Join(dir, "kubeconfig")
+	kc := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    server: %s
+  name: mock
+contexts:
+- context:
+    cluster: mock
+    user: mock
+  name: mock
+current-context: mock
+users:
+- name: mock
+  user:
+    token: test
+`, srv.URL)
+	if err := os.WriteFile(kcPath, []byte(kc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return dir, kcPath
+}
+
+func TestConfigFileProvidesDefaultsToAnalyzeAndMigrate(t *testing.T) {
+	resetCmdState(t)
+	dir, kc := setupMockClusterAndCwd(t, "target: traefik\noutputDir: ./custom-mig\nnamespace: prod\n")
+
+	// analyze without --target uses .kube-migrate.yaml target & namespace
+	rootCmd.SetArgs([]string{"--kubeconfig", kc, "analyze", "-o", "json"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("analyze failed: %v", err)
+	}
+	if analyzeTarget != "traefik" {
+		t.Errorf("expected analyzeTarget 'traefik' from config, got %q", analyzeTarget)
+	}
+	if namespace != "prod" {
+		t.Errorf("expected namespace 'prod' from config, got %q", namespace)
+	}
+
+	// migrate without --target or --output-dir uses config defaults
+	resetCmdState(t)
+	rootCmd.SetArgs([]string{"--kubeconfig", kc, "migrate"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("migrate failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "custom-mig", "00-migration-report.md")); err != nil {
+		t.Errorf("expected report written to config outputDir ./custom-mig: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "custom-mig", "03-ingresses", "prod-app-prod.yaml")); err != nil {
+		t.Errorf("expected prod ingress generated via config namespace: %v", err)
+	}
+}
+
+func TestCLIFlagsOverrideConfigFile(t *testing.T) {
+	resetCmdState(t)
+	dir, kc := setupMockClusterAndCwd(t, "target: traefik\noutputDir: ./from-config\nnamespace: prod\n")
+
+	rootCmd.SetArgs([]string{"--kubeconfig", kc, "migrate", "--target", "gateway-api", "--output-dir", "./from-flag"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("migrate failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "from-flag", "03-gateway", "gateway.yaml")); err != nil {
+		t.Errorf("expected gateway.yaml in CLI override dir ./from-flag: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "from-config")); !os.IsNotExist(err) {
+		t.Errorf("expected ./from-config not to be created when --output-dir passed")
+	}
+}
+
+func TestMissingTargetErrorsWithoutConfig(t *testing.T) {
+	resetCmdState(t)
+	_, kc := setupMockClusterAndCwd(t, "")
+
+	rootCmd.SetArgs([]string{"--kubeconfig", kc, "analyze"})
+	if err := rootCmd.Execute(); err == nil {
+		t.Fatal("expected error when --target omitted and no .kube-migrate.yaml exists")
+	}
+}
+
+func TestInvalidConfigFailsEarly(t *testing.T) {
+	resetCmdState(t)
+	_, kc := setupMockClusterAndCwd(t, "target: unsupported-ctrl\n")
+
+	rootCmd.SetArgs([]string{"--kubeconfig", kc, "scan"})
+	if err := rootCmd.Execute(); err == nil {
+		t.Fatal("expected error for invalid target in .kube-migrate.yaml")
+	}
+}
