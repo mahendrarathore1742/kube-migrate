@@ -63,12 +63,11 @@ func runAnalyze(_ *cobra.Command) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(report)
 	default:
-		printAnalysisReport(report)
+		return printAnalysisReport(report)
 	}
-	return nil
 }
 
-func printAnalysisReport(r *analyzer.AnalysisReport) {
+func printAnalysisReport(r *analyzer.AnalysisReport) error {
 	fmt.Printf("\n🔬 Annotation Compatibility Report (target: %s)\n", r.Target)
 	fmt.Printf("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
 
@@ -91,8 +90,12 @@ func printAnalysisReport(r *analyzer.AnalysisReport) {
 
 		if len(ir.Mappings) > 0 {
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintf(w, "    ANNOTATION\tSTATUS\tTARGET RESOURCE\tNOTE\n")
-			fmt.Fprintf(w, "    ──────────\t──────\t───────────────\t────\n")
+			if _, err := fmt.Fprintf(w, "    ANNOTATION\tSTATUS\tTARGET RESOURCE\tNOTE\n"); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(w, "    ──────────\t──────\t───────────────\t────\n"); err != nil {
+				return err
+			}
 			for _, m := range ir.Mappings {
 				icon := "✅"
 				switch m.Status {
@@ -101,11 +104,16 @@ func printAnalysisReport(r *analyzer.AnalysisReport) {
 				case "unsupported":
 					icon = "❌"
 				}
-				fmt.Fprintf(w, "    %s %s\t%s\t%s\t%s\n",
-					icon, m.OriginalKey, m.Status, m.TargetResource, m.Note)
+				if _, err := fmt.Fprintf(w, "    %s %s\t%s\t%s\t%s\n",
+					icon, m.OriginalKey, m.Status, m.TargetResource, m.Note); err != nil {
+					return err
+				}
 			}
-			w.Flush()
+			if err := w.Flush(); err != nil {
+				return err
+			}
 		}
 		fmt.Println()
 	}
+	return nil
 }

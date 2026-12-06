@@ -259,10 +259,10 @@ func TestConvertIngressIgnoresAnnotations(t *testing.T) {
 			Name:      "filtered",
 			Namespace: "default",
 			Annotations: map[string]string{
-				"nginx.ingress.kubernetes.io/ssl-redirect": "true",
+				"nginx.ingress.kubernetes.io/ssl-redirect":         "true",
 				"kubectl.kubernetes.io/last-applied-configuration": "{}",
 				"meta.helm.sh/release-name":                        "my-release",
-				"custom-internal-annotation":                        "value",
+				"custom-internal-annotation":                       "value",
 			},
 		},
 	}

@@ -54,7 +54,6 @@ func (g *OutputGenerator) Write(files []GeneratedFile, report *analyzer.Analysis
 	return nil
 }
 
-
 // BuildReportFile creates the migration report as a GeneratedFile without writing to disk.
 func (g *OutputGenerator) BuildReportFile(report *analyzer.AnalysisReport) GeneratedFile {
 	return GeneratedFile{
@@ -68,14 +67,14 @@ func (g *OutputGenerator) buildReport(report *analyzer.AnalysisReport) string {
 	var b strings.Builder
 
 	b.WriteString("# Migration Report\n\n")
-	b.WriteString(fmt.Sprintf("**Target:** %s\n\n", report.Target))
+	fmt.Fprintf(&b, "**Target:** %s\n\n", report.Target)
 	b.WriteString("## Summary\n\n")
 	b.WriteString("| Metric | Count |\n")
 	b.WriteString("|--------|-------|\n")
-	b.WriteString(fmt.Sprintf("| Total Ingresses | %d |\n", report.Summary.Total))
-	b.WriteString(fmt.Sprintf("| Fully Compatible ✅ | %d |\n", report.Summary.FullyCompatible))
-	b.WriteString(fmt.Sprintf("| Needs Workaround ⚠️ | %d |\n", report.Summary.NeedsWorkaround))
-	b.WriteString(fmt.Sprintf("| Has Unsupported ❌ | %d |\n\n", report.Summary.HasUnsupported))
+	fmt.Fprintf(&b, "| Total Ingresses | %d |\n", report.Summary.Total)
+	fmt.Fprintf(&b, "| Fully Compatible ✅ | %d |\n", report.Summary.FullyCompatible)
+	fmt.Fprintf(&b, "| Needs Workaround ⚠️ | %d |\n", report.Summary.NeedsWorkaround)
+	fmt.Fprintf(&b, "| Has Unsupported ❌ | %d |\n\n", report.Summary.HasUnsupported)
 
 	b.WriteString("## Per-Ingress Analysis\n\n")
 
@@ -88,7 +87,7 @@ func (g *OutputGenerator) buildReport(report *analyzer.AnalysisReport) string {
 			statusIcon = "❌"
 		}
 
-		b.WriteString(fmt.Sprintf("### %s %s/%s\n\n", statusIcon, ir.Namespace, ir.Name))
+		fmt.Fprintf(&b, "### %s %s/%s\n\n", statusIcon, ir.Namespace, ir.Name)
 
 		if len(ir.Mappings) > 0 {
 			b.WriteString("| Annotation | Status | Target Resource | Note |\n")
@@ -101,8 +100,8 @@ func (g *OutputGenerator) buildReport(report *analyzer.AnalysisReport) string {
 				case "unsupported":
 					icon = "❌"
 				}
-				b.WriteString(fmt.Sprintf("| %s `%s` | %s | %s | %s |\n",
-					icon, m.OriginalKey, m.Status, m.TargetResource, m.Note))
+				fmt.Fprintf(&b, "| %s `%s` | %s | %s | %s |\n",
+					icon, m.OriginalKey, m.Status, m.TargetResource, m.Note)
 			}
 			b.WriteString("\n")
 		} else {
@@ -115,40 +114,40 @@ func (g *OutputGenerator) buildReport(report *analyzer.AnalysisReport) string {
 
 // CreateZip creates an in-memory ZIP of all generated files plus the migration report.
 func CreateZip(files []GeneratedFile, report *analyzer.AnalysisReport) ([]byte, error) {
-var buf bytes.Buffer
-w := zip.NewWriter(&buf)
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
 
-// Add the migration report
-gen := NewOutputGenerator(".")
-reportContent := gen.buildReport(report)
-if err := addToZip(w, "00-migration-report.md", reportContent); err != nil {
-return nil, err
-}
+	// Add the migration report
+	gen := NewOutputGenerator(".")
+	reportContent := gen.buildReport(report)
+	if err := addToZip(w, "00-migration-report.md", reportContent); err != nil {
+		return nil, err
+	}
 
-for _, f := range files {
-if err := addToZip(w, f.RelPath, f.Content); err != nil {
-return nil, err
-}
-}
+	for _, f := range files {
+		if err := addToZip(w, f.RelPath, f.Content); err != nil {
+			return nil, err
+		}
+	}
 
-if err := w.Close(); err != nil {
-return nil, fmt.Errorf("closing zip: %w", err)
-}
-return buf.Bytes(), nil
+	if err := w.Close(); err != nil {
+		return nil, fmt.Errorf("closing zip: %w", err)
+	}
+	return buf.Bytes(), nil
 }
 
 func addToZip(w *zip.Writer, name, content string) error {
-f, err := w.Create(name)
-if err != nil {
-return err
-}
-_, err = f.Write([]byte(content))
-return err
+	f, err := w.Create(name)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write([]byte(content))
+	return err
 }
 
 // GenerateMigrationReport produces the markdown migration report content.
 // Exported so the API layer can include it in the response files list.
 func GenerateMigrationReport(files []GeneratedFile, report *analyzer.AnalysisReport) string {
-gen := NewOutputGenerator(".")
-return gen.buildReport(report)
+	gen := NewOutputGenerator(".")
+	return gen.buildReport(report)
 }

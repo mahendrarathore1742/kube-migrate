@@ -211,8 +211,8 @@ func TestExtractVersion(t *testing.T) {
 			expectedVer: "unknown",
 		},
 		{
-			name:       "empty containers",
-			containers: []corev1.Container{},
+			name:        "empty containers",
+			containers:  []corev1.Container{},
 			expectedVer: "unknown",
 		},
 		{

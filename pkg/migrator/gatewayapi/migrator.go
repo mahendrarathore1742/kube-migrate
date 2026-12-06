@@ -13,7 +13,7 @@ import (
 
 // Version constants with environment variable overrides.
 var (
-	gatewayAPIVersion = getEnvOrDefault("KUBE_MIGRATE_GATEWAY_API_VERSION", "v1.2.0")
+	gatewayAPIVersion   = getEnvOrDefault("KUBE_MIGRATE_GATEWAY_API_VERSION", "v1.2.0")
 	envoyGatewayVersion = getEnvOrDefault("KUBE_MIGRATE_ENVOY_GATEWAY_VERSION", "v1.3.0")
 )
 
@@ -183,7 +183,7 @@ spec:
 	i := 1
 	for _, host := range sortedHosts {
 		secret := tlsHosts[host]
-		b.WriteString(fmt.Sprintf(`    - name: https-%d
+		fmt.Fprintf(&b, `    - name: https-%d
       protocol: HTTPS
       port: 443
       hostname: "%s"
@@ -195,7 +195,7 @@ spec:
         certificateRefs:
           - kind: Secret
             name: %s
-`, i, host, secret))
+`, i, host, secret)
 		i++
 	}
 
@@ -213,7 +213,7 @@ func generateHTTPRoutes(ing scanner.IngressInfo) []generator.GeneratedFile {
 	// Generate redirect route (HTTP→HTTPS) if ssl-redirect is enabled
 	if v, ok := ing.NginxAnnotations["ssl-redirect"]; ok && v == "true" {
 		var b strings.Builder
-		b.WriteString(fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
+		fmt.Fprintf(&b, `apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: %s-redirect
@@ -224,10 +224,10 @@ spec:
       namespace: envoy-gateway-system
       sectionName: http
   hostnames:
-`, ing.Name, ing.Namespace))
+`, ing.Name, ing.Namespace)
 
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf("    - \"%s\"\n", host))
+			fmt.Fprintf(&b, "    - \"%s\"\n", host)
 		}
 
 		b.WriteString(`  rules:
@@ -248,7 +248,7 @@ spec:
 
 	// Generate main HTTPRoute
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
+	fmt.Fprintf(&b, `apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: %s
@@ -257,7 +257,7 @@ spec:
   parentRefs:
     - name: main-gateway
       namespace: envoy-gateway-system
-`, ing.Name, ing.Namespace))
+`, ing.Name, ing.Namespace)
 
 	// Attach to HTTPS listener if TLS is configured
 	if len(ing.TLS) > 0 {
@@ -268,7 +268,7 @@ spec:
 	if len(ing.Hosts) > 0 {
 		b.WriteString("  hostnames:\n")
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf("    - \"%s\"\n", host))
+			fmt.Fprintf(&b, "    - \"%s\"\n", host)
 		}
 	}
 
@@ -284,26 +284,26 @@ spec:
 				matchType = "RegularExpression"
 			}
 
-			b.WriteString(fmt.Sprintf(`    - matches:
+			fmt.Fprintf(&b, `    - matches:
         - path:
             type: %s
             value: %s
       backendRefs:
         - name: %s
           port: %d
-`, matchType, path.Path, path.ServiceName, path.ServicePort))
+`, matchType, path.Path, path.ServiceName, path.ServicePort)
 		}
 	}
 
 	// Add rewrite filter if rewrite-target is set
 	if target, ok := ing.NginxAnnotations["rewrite-target"]; ok {
-		b.WriteString(fmt.Sprintf(`      filters:
+		fmt.Fprintf(&b, `      filters:
         - type: URLRewrite
           urlRewrite:
             path:
               type: ReplacePrefixMatch
               replacePrefixMatch: %s
-`, target))
+`, target)
 	}
 
 	files = append(files, generator.GeneratedFile{
@@ -435,9 +435,9 @@ echo ""
 `)
 	for _, ing := range scan.Ingresses {
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf(`echo "Testing %s..."
+			fmt.Fprintf(&b, `echo "Testing %s..."
 curl -sk --resolve %s:443:$EG_IP https://%s/ -o /dev/null -w "  %%{http_code} %%{time_total}s\n"
-`, host, host, host))
+`, host, host, host)
 		}
 	}
 

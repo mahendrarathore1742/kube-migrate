@@ -252,14 +252,14 @@ spec:
 func generateUpdatedIngress(ing scanner.IngressInfo) generator.GeneratedFile {
 	var b strings.Builder
 
-	b.WriteString(fmt.Sprintf(`apiVersion: networking.k8s.io/v1
+	fmt.Fprintf(&b, `apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: %s
   namespace: %s
   annotations:
     # Switched to Traefik
-    kubernetes.io/ingress.class: traefik`, ing.Name, ing.Namespace))
+    kubernetes.io/ingress.class: traefik`, ing.Name, ing.Namespace)
 
 	// Add middleware annotations if any were generated
 	var mwNames []string
@@ -280,8 +280,8 @@ metadata:
 	}
 
 	if len(mwNames) > 0 {
-		b.WriteString(fmt.Sprintf("\n    traefik.ingress.kubernetes.io/router.middlewares: %s",
-			strings.Join(mwNames, ",")))
+		fmt.Fprintf(&b, "\n    traefik.ingress.kubernetes.io/router.middlewares: %s",
+			strings.Join(mwNames, ","))
 	}
 
 	b.WriteString("\nspec:\n  ingressClassName: traefik\n")
@@ -290,11 +290,11 @@ metadata:
 	if len(ing.TLS) > 0 {
 		b.WriteString("  tls:\n")
 		for _, tls := range ing.TLS {
-			b.WriteString(fmt.Sprintf("    - secretName: %s\n", tls.SecretName))
+			fmt.Fprintf(&b, "    - secretName: %s\n", tls.SecretName)
 			if len(tls.Hosts) > 0 {
 				b.WriteString("      hosts:\n")
 				for _, h := range tls.Hosts {
-					b.WriteString(fmt.Sprintf("        - %s\n", h))
+					fmt.Fprintf(&b, "        - %s\n", h)
 				}
 			}
 		}
@@ -304,7 +304,7 @@ metadata:
 	if len(ing.Rules) > 0 {
 		b.WriteString("  rules:\n")
 		for _, rule := range ing.Rules {
-			b.WriteString(fmt.Sprintf("    - host: %s\n", rule.Host))
+			fmt.Fprintf(&b, "    - host: %s\n", rule.Host)
 			if len(rule.Paths) > 0 {
 				b.WriteString("      http:\n        paths:\n")
 				for _, p := range rule.Paths {
@@ -312,13 +312,13 @@ metadata:
 					if pathType == "" {
 						pathType = "Prefix"
 					}
-					b.WriteString(fmt.Sprintf("          - path: %s\n", p.Path))
-					b.WriteString(fmt.Sprintf("            pathType: %s\n", pathType))
+					fmt.Fprintf(&b, "          - path: %s\n", p.Path)
+					fmt.Fprintf(&b, "            pathType: %s\n", pathType)
 					b.WriteString("            backend:\n")
 					b.WriteString("              service:\n")
-					b.WriteString(fmt.Sprintf("                name: %s\n", p.ServiceName))
+					fmt.Fprintf(&b, "                name: %s\n", p.ServiceName)
 					b.WriteString("                port:\n")
-					b.WriteString(fmt.Sprintf("                  number: %d\n", p.ServicePort))
+					fmt.Fprintf(&b, "                  number: %d\n", p.ServicePort)
 				}
 			}
 		}
@@ -355,9 +355,9 @@ echo ""
 
 	for _, ing := range scan.Ingresses {
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf(`echo "Testing %s..."
+			fmt.Fprintf(&b, `echo "Testing %s..."
 curl -sk --resolve %s:443:$TRAEFIK_IP https://%s/ -o /dev/null -w "  %%{http_code} %%{time_total}s\n"
-`, host, host, host))
+`, host, host, host)
 		}
 	}
 

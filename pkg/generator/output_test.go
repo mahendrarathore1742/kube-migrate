@@ -188,8 +188,8 @@ func TestCreateZip(t *testing.T) {
 
 	// Check expected files
 	expectedFiles := map[string]bool{
-		"install.sh":            false,
-		"route.yaml":            false,
+		"install.sh":             false,
+		"route.yaml":             false,
 		"00-migration-report.md": false,
 	}
 
