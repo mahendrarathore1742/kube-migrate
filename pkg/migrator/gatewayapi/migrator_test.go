@@ -238,3 +238,40 @@ func TestMigrate_MatchesCorrectHTTPSListenersAndReferenceGrant(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrate_NamedPortFallback(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "default",
+				Name:      "named-port-app",
+				Hosts:     []string{"app.example.com"},
+				Rules: []scanner.RuleInfo{
+					{
+						Host: "app.example.com",
+						Paths: []scanner.PathInfo{
+							{Path: "/", PathType: "Prefix", ServiceName: "svc", ServicePortName: "http"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	for _, f := range files {
+		if f.RelPath == "04-httproutes/default-named-port-app.yaml" {
+			if strings.Contains(f.Content, "port: 0") {
+				t.Errorf("must not emit invalid port: 0 in:\n%s", f.Content)
+			}
+			if !strings.Contains(f.Content, "port: 80") || !strings.Contains(f.Content, "source named port: http") {
+				t.Errorf("expected port 80 fallback with named-port comment in:\n%s", f.Content)
+			}
+		}
+	}
+}

@@ -111,3 +111,40 @@ func TestMigrate_VerifyScriptHasHosts(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrate_NamedPort(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "default",
+				Name:      "named-port-app",
+				Hosts:     []string{"app.example.com"},
+				Rules: []scanner.RuleInfo{
+					{
+						Host: "app.example.com",
+						Paths: []scanner.PathInfo{
+							{Path: "/", ServiceName: "svc", ServicePortName: "http"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "traefik"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	for _, f := range files {
+		if f.RelPath == "03-ingresses/default-named-port-app.yaml" {
+			if !strings.Contains(f.Content, "name: http") {
+				t.Errorf("expected named port 'name: http' in:\n%s", f.Content)
+			}
+			if strings.Contains(f.Content, "number: 0") {
+				t.Errorf("must not emit invalid 'number: 0' in:\n%s", f.Content)
+			}
+		}
+	}
+}

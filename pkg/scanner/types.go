@@ -41,8 +41,9 @@ type RuleInfo struct {
 
 // PathInfo holds a single path within an Ingress rule.
 type PathInfo struct {
-	Path        string `json:"path"`
-	PathType    string `json:"pathType"`
-	ServiceName string `json:"serviceName"`
-	ServicePort int32  `json:"servicePort"`
+	Path            string `json:"path"`
+	PathType        string `json:"pathType"`
+	ServiceName     string `json:"serviceName"`
+	ServicePort     int32  `json:"servicePort"`
+	ServicePortName string `json:"servicePortName,omitempty"`
 }

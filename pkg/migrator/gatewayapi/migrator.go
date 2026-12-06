@@ -13,7 +13,7 @@ import (
 
 // Version constants with environment variable overrides.
 var (
-	gatewayAPIVersion = getEnvOrDefault("KUBE_MIGRATE_GATEWAY_API_VERSION", "v1.2.0")
+	gatewayAPIVersion   = getEnvOrDefault("KUBE_MIGRATE_GATEWAY_API_VERSION", "v1.2.0")
 	envoyGatewayVersion = getEnvOrDefault("KUBE_MIGRATE_ENVOY_GATEWAY_VERSION", "v1.3.0")
 )
 
@@ -368,7 +368,7 @@ spec:
 	if len(ing.Hosts) > 0 {
 		b.WriteString("  hostnames:\n")
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf("    - \"%s\"\n", host))
+			fmt.Fprintf(&b, "    - \"%s\"\n", host)
 		}
 	}
 
@@ -384,26 +384,35 @@ spec:
 				matchType = "RegularExpression"
 			}
 
-			b.WriteString(fmt.Sprintf(`    - matches:
+			portVal := path.ServicePort
+			portComment := ""
+			if portVal <= 0 {
+				portVal = 80
+				if path.ServicePortName != "" {
+					portComment = fmt.Sprintf(" # TODO: Gateway API requires numeric port (source named port: %s)", path.ServicePortName)
+				}
+			}
+
+			fmt.Fprintf(&b, `    - matches:
         - path:
             type: %s
             value: %s
       backendRefs:
         - name: %s
-          port: %d
-`, matchType, path.Path, path.ServiceName, path.ServicePort))
+          port: %d%s
+`, matchType, path.Path, path.ServiceName, portVal, portComment)
 		}
 	}
 
 	// Add rewrite filter if rewrite-target is set
 	if target, ok := ing.NginxAnnotations["rewrite-target"]; ok {
-		b.WriteString(fmt.Sprintf(`      filters:
+		fmt.Fprintf(&b, `      filters:
         - type: URLRewrite
           urlRewrite:
             path:
               type: ReplacePrefixMatch
               replacePrefixMatch: %s
-`, target))
+`, target)
 	}
 
 	files = append(files, generator.GeneratedFile{
@@ -535,9 +544,9 @@ echo ""
 `)
 	for _, ing := range scan.Ingresses {
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf(`echo "Testing %s..."
+			fmt.Fprintf(&b, `echo "Testing %s..."
 curl -sk --resolve %s:443:$EG_IP https://%s/ -o /dev/null -w "  %%{http_code} %%{time_total}s\n"
-`, host, host, host))
+`, host, host, host)
 		}
 	}
 
