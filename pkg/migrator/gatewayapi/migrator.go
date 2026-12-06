@@ -2,8 +2,10 @@ package gatewayapi
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
@@ -428,38 +430,58 @@ spec:
 func generatePolicies(ing scanner.IngressInfo) []generator.GeneratedFile {
 	var files []generator.GeneratedFile
 
-	// Rate limit policy
-	if rps, ok := ing.NginxAnnotations["limit-rps"]; ok {
-		policy := fmt.Sprintf(`apiVersion: gateway.envoyproxy.io/v1alpha1
+	// Merge BackendTrafficPolicy (rate limit + timeout) into a single resource per HTTPRoute
+	// so Envoy Gateway does not report conflicting policies on the same targetRef.
+	rps, hasRateLimit := ing.NginxAnnotations["limit-rps"]
+	timeoutRaw, hasTimeout := ing.NginxAnnotations["proxy-read-timeout"]
+	if hasRateLimit || hasTimeout {
+		var b strings.Builder
+		fmt.Fprintf(&b, `apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: BackendTrafficPolicy
 metadata:
-  name: %s-rate-limit
+  name: %s-traffic-policy
   namespace: %s
 spec:
   targetRefs:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       name: %s
-  rateLimit:
+`, ing.Name, ing.Namespace, ing.Name)
+
+		if hasRateLimit {
+			fmt.Fprintf(&b, `  rateLimit:
     type: Local
     local:
       rules:
         - limit:
             requests: %s
             unit: Second
-`, ing.Name, ing.Namespace, ing.Name, rps)
+`, strings.TrimSpace(rps))
+		}
+
+		if hasTimeout {
+			reqSec, connectSec := normalizeTimeouts(timeoutRaw)
+			fmt.Fprintf(&b, `  timeout:
+    tcp:
+      connectTimeout: %ds
+    http:
+      requestTimeout: %ds
+`, connectSec, reqSec)
+		}
 
 		files = append(files, generator.GeneratedFile{
-			RelPath:     fmt.Sprintf("05-policies/%s-%s-rate-limit.yaml", ing.Namespace, ing.Name),
-			Content:     policy,
-			Description: fmt.Sprintf("Rate limit policy for %s/%s", ing.Namespace, ing.Name),
+			RelPath:     fmt.Sprintf("05-policies/%s-%s-traffic-policy.yaml", ing.Namespace, ing.Name),
+			Content:     b.String(),
+			Description: fmt.Sprintf("BackendTrafficPolicy for %s/%s", ing.Namespace, ing.Name),
 			Category:    "policy",
 		})
 	}
 
 	// Auth policy
 	if authURL, ok := ing.NginxAnnotations["auth-url"]; ok {
-		policy := fmt.Sprintf(`apiVersion: gateway.envoyproxy.io/v1alpha1
+		svcName, svcNS, svcPort, authPath, externalNote := parseExtAuthURL(authURL, ing.Namespace)
+		var b strings.Builder
+		fmt.Fprintf(&b, `apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy
 metadata:
   name: %s-ext-auth
@@ -472,54 +494,93 @@ spec:
   extAuth:
     http:
       backendRef:
-        name: auth-service
-        port: 80
-      path: "%s"
-`, ing.Name, ing.Namespace, ing.Name, authURL)
+        name: %s
+        port: %d
+`, ing.Name, ing.Namespace, ing.Name, svcName, svcPort)
+		if svcNS != "" && svcNS != ing.Namespace {
+			fmt.Fprintf(&b, "        namespace: %s\n", svcNS)
+		}
+		if externalNote != "" {
+			fmt.Fprintf(&b, "      %s\n", externalNote)
+		}
+		fmt.Fprintf(&b, "      path: %q\n", authPath)
 
 		if headers, ok := ing.NginxAnnotations["auth-response-headers"]; ok {
-			policy += "      headersToBackend:\n"
+			b.WriteString("      headersToBackend:\n")
 			for _, h := range strings.Split(headers, ",") {
-				policy += fmt.Sprintf("        - \"%s\"\n", strings.TrimSpace(h))
+				trimmed := strings.TrimSpace(h)
+				if trimmed != "" {
+					fmt.Fprintf(&b, "        - %q\n", trimmed)
+				}
 			}
 		}
 
 		files = append(files, generator.GeneratedFile{
 			RelPath:     fmt.Sprintf("05-policies/%s-%s-security.yaml", ing.Namespace, ing.Name),
-			Content:     policy,
+			Content:     b.String(),
 			Description: fmt.Sprintf("Security policy for %s/%s", ing.Namespace, ing.Name),
 			Category:    "policy",
 		})
 	}
 
-	// Timeout policy
-	if timeout, ok := ing.NginxAnnotations["proxy-read-timeout"]; ok {
-		policy := fmt.Sprintf(`apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: BackendTrafficPolicy
-metadata:
-  name: %s-timeout
-  namespace: %s
-spec:
-  targetRefs:
-    - group: gateway.networking.k8s.io
-      kind: HTTPRoute
-      name: %s
-  timeout:
-    tcp:
-      connectTimeout: 5s
-    http:
-      requestTimeout: %ss
-`, ing.Name, ing.Namespace, ing.Name, timeout)
+	return files
+}
 
-		files = append(files, generator.GeneratedFile{
-			RelPath:     fmt.Sprintf("05-policies/%s-%s-timeout.yaml", ing.Namespace, ing.Name),
-			Content:     policy,
-			Description: fmt.Sprintf("Timeout policy for %s/%s", ing.Namespace, ing.Name),
-			Category:    "policy",
-		})
+func normalizeTimeouts(raw string) (reqSeconds int, connectSeconds int) {
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.TrimSuffix(cleaned, "s")
+	req, err := strconv.Atoi(cleaned)
+	if err != nil || req <= 0 {
+		req = 60
+	}
+	connect := 5
+	if req < connect {
+		connect = req
+	}
+	return req, connect
+}
+
+func parseExtAuthURL(rawURL, defaultNS string) (svcName, svcNS string, port int, path, externalNote string) {
+	port = 80
+	path = "/"
+	svcName = "auth-service"
+	svcNS = defaultNS
+
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return svcName, svcNS, port, path, fmt.Sprintf("# TODO: verify extAuth backendRef for auth-url %q", rawURL)
 	}
 
-	return files
+	if u.Scheme == "https" {
+		port = 443
+	}
+	if pStr := u.Port(); pStr != "" {
+		if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 {
+			port = p
+		}
+	}
+
+	reqURI := u.RequestURI()
+	if reqURI != "" {
+		path = reqURI
+	}
+
+	host := u.Hostname()
+	parts := strings.Split(host, ".")
+	if strings.HasSuffix(host, ".svc.cluster.local") || (len(parts) >= 3 && parts[2] == "svc") {
+		svcName = parts[0]
+		svcNS = parts[1]
+	} else if len(parts) == 2 && !strings.Contains(parts[1], "com") && !strings.Contains(parts[1], "io") && !strings.Contains(parts[1], "org") && !strings.Contains(parts[1], "net") {
+		svcName = parts[0]
+		svcNS = parts[1]
+	} else if len(parts) == 1 && host != "" {
+		svcName = host
+	} else {
+		svcName = parts[0]
+		externalNote = fmt.Sprintf("# TODO: auth-url targets external host %q; point backendRef at an internal Service or ExternalName", host)
+	}
+
+	return svcName, svcNS, port, path, externalNote
 }
 
 func generateVerifyScript(scan *scanner.ScanResult) generator.GeneratedFile {
