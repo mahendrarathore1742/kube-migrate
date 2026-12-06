@@ -45,12 +45,11 @@ func runScan(_ *cobra.Command) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(result)
 	default:
-		printScanResult(result)
+		return printScanResult(result)
 	}
-	return nil
 }
 
-func printScanResult(r *scanner.ScanResult) {
+func printScanResult(r *scanner.ScanResult) error {
 	fmt.Printf("\n🔍 Cluster Scan Results\n")
 	fmt.Printf("━━━━━━━━━━━━━━━━━━━━━━\n\n")
 
@@ -61,12 +60,16 @@ func printScanResult(r *scanner.ScanResult) {
 	fmt.Printf("  Found %d ingress(es)\n\n", len(r.Ingresses))
 
 	if len(r.Ingresses) == 0 {
-		return
+		return nil
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintf(w, "  NAMESPACE\tNAME\tHOSTS\tANNOTATIONS\tCOMPLEXITY\n")
-	fmt.Fprintf(w, "  ─────────\t────\t─────\t───────────\t──────────\n")
+	if _, err := fmt.Fprintf(w, "  NAMESPACE\tNAME\tHOSTS\tANNOTATIONS\tCOMPLEXITY\n"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "  ─────────\t────\t─────\t───────────\t──────────\n"); err != nil {
+		return err
+	}
 
 	for _, ing := range r.Ingresses {
 		hosts := ""
@@ -76,10 +79,15 @@ func printScanResult(r *scanner.ScanResult) {
 			}
 			hosts += h
 		}
-		fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\n",
+		if _, err := fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\n",
 			ing.Namespace, ing.Name, hosts,
-			len(ing.NginxAnnotations), ing.Complexity)
+			len(ing.NginxAnnotations), ing.Complexity); err != nil {
+			return err
+		}
 	}
-	w.Flush()
+	if err := w.Flush(); err != nil {
+		return err
+	}
 	fmt.Println()
+	return nil
 }

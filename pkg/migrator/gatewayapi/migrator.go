@@ -13,7 +13,7 @@ import (
 
 // Version constants with environment variable overrides.
 var (
-	gatewayAPIVersion = getEnvOrDefault("KUBE_MIGRATE_GATEWAY_API_VERSION", "v1.2.0")
+	gatewayAPIVersion   = getEnvOrDefault("KUBE_MIGRATE_GATEWAY_API_VERSION", "v1.2.0")
 	envoyGatewayVersion = getEnvOrDefault("KUBE_MIGRATE_ENVOY_GATEWAY_VERSION", "v1.3.0")
 )
 
@@ -44,12 +44,14 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	files = append(files, generateEnvoyGatewayValues())
 
 	// 3. Gateway resources
+	listeners, hostToListener := buildTLSListeners(scan)
 	files = append(files, generateGatewayClass())
-	files = append(files, generateGateway(scan))
+	files = append(files, generateGateway(listeners))
+	files = append(files, generateReferenceGrants(listeners)...)
 
 	// 4. HTTPRoutes
 	for _, ing := range scan.Ingresses {
-		routes := generateHTTPRoutes(ing)
+		routes := generateHTTPRoutes(ing, hostToListener)
 		files = append(files, routes...)
 	}
 
@@ -145,7 +147,56 @@ spec:
 	}
 }
 
-func generateGateway(scan *scanner.ScanResult) generator.GeneratedFile {
+type tlsListener struct {
+	Name            string
+	Host            string
+	SecretName      string
+	SecretNamespace string
+}
+
+func buildTLSListeners(scan *scanner.ScanResult) ([]tlsListener, map[string]string) {
+	type secretRef struct {
+		name      string
+		namespace string
+	}
+	tlsHosts := make(map[string]secretRef)
+	for _, ing := range scan.Ingresses {
+		for _, tls := range ing.TLS {
+			for _, host := range tls.Hosts {
+				if host == "" {
+					continue
+				}
+				tlsHosts[host] = secretRef{
+					name:      tls.SecretName,
+					namespace: ing.Namespace,
+				}
+			}
+		}
+	}
+
+	sortedHosts := make([]string, 0, len(tlsHosts))
+	for host := range tlsHosts {
+		sortedHosts = append(sortedHosts, host)
+	}
+	sort.Strings(sortedHosts)
+
+	listeners := make([]tlsListener, 0, len(sortedHosts))
+	hostToListener := make(map[string]string, len(sortedHosts))
+	for i, host := range sortedHosts {
+		ref := tlsHosts[host]
+		name := fmt.Sprintf("https-%d", i+1)
+		listeners = append(listeners, tlsListener{
+			Name:            name,
+			Host:            host,
+			SecretName:      ref.name,
+			SecretNamespace: ref.namespace,
+		})
+		hostToListener[host] = name
+	}
+	return listeners, hostToListener
+}
+
+func generateGateway(listeners []tlsListener) generator.GeneratedFile {
 	var b strings.Builder
 	b.WriteString(`apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -163,27 +214,8 @@ spec:
           from: All
 `)
 
-	// Add HTTPS listeners per TLS host
-	tlsHosts := make(map[string]string) // host -> secretName
-	for _, ing := range scan.Ingresses {
-		for _, tls := range ing.TLS {
-			for _, host := range tls.Hosts {
-				tlsHosts[host] = tls.SecretName
-			}
-		}
-	}
-
-	// Sort hosts for deterministic output
-	sortedHosts := make([]string, 0, len(tlsHosts))
-	for host := range tlsHosts {
-		sortedHosts = append(sortedHosts, host)
-	}
-	sort.Strings(sortedHosts)
-
-	i := 1
-	for _, host := range sortedHosts {
-		secret := tlsHosts[host]
-		b.WriteString(fmt.Sprintf(`    - name: https-%d
+	for _, l := range listeners {
+		fmt.Fprintf(&b, `    - name: %s
       protocol: HTTPS
       port: 443
       hostname: "%s"
@@ -195,8 +227,10 @@ spec:
         certificateRefs:
           - kind: Secret
             name: %s
-`, i, host, secret))
-		i++
+`, l.Name, l.Host, l.SecretName)
+		if l.SecretNamespace != "" && l.SecretNamespace != "envoy-gateway-system" {
+			fmt.Fprintf(&b, "            namespace: %s\n", l.SecretNamespace)
+		}
 	}
 
 	return generator.GeneratedFile{
@@ -207,13 +241,57 @@ spec:
 	}
 }
 
-func generateHTTPRoutes(ing scanner.IngressInfo) []generator.GeneratedFile {
+func generateReferenceGrants(listeners []tlsListener) []generator.GeneratedFile {
+	nsSet := make(map[string]bool)
+	for _, l := range listeners {
+		if l.SecretNamespace != "" && l.SecretNamespace != "envoy-gateway-system" {
+			nsSet[l.SecretNamespace] = true
+		}
+	}
+	if len(nsSet) == 0 {
+		return nil
+	}
+
+	namespaces := make([]string, 0, len(nsSet))
+	for ns := range nsSet {
+		namespaces = append(namespaces, ns)
+	}
+	sort.Strings(namespaces)
+
+	files := make([]generator.GeneratedFile, 0, len(namespaces))
+	for _, ns := range namespaces {
+		content := fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-main-gateway-secrets
+  namespace: %s
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      namespace: envoy-gateway-system
+  to:
+    - group: ""
+      kind: Secret
+`, ns)
+		files = append(files, generator.GeneratedFile{
+			RelPath:     fmt.Sprintf("03-gateway/reference-grant-%s.yaml", ns),
+			Content:     content,
+			Description: fmt.Sprintf("Allow main-gateway to reference TLS Secrets in %s", ns),
+			Category:    "gateway",
+		})
+	}
+	return files
+}
+
+func generateHTTPRoutes(ing scanner.IngressInfo, hostToListener map[string]string) []generator.GeneratedFile {
 	var files []generator.GeneratedFile
 
-	// Generate redirect route (HTTP→HTTPS) if ssl-redirect is enabled
-	if v, ok := ing.NginxAnnotations["ssl-redirect"]; ok && v == "true" {
+	// Generate redirect route (HTTP→HTTPS) if ssl-redirect or force-ssl-redirect is enabled
+	sslRedirect := ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true"
+	if sslRedirect {
 		var b strings.Builder
-		b.WriteString(fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
+		fmt.Fprintf(&b, `apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: %s-redirect
@@ -223,11 +301,13 @@ spec:
     - name: main-gateway
       namespace: envoy-gateway-system
       sectionName: http
-  hostnames:
-`, ing.Name, ing.Namespace))
+`, ing.Name, ing.Namespace)
 
-		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf("    - \"%s\"\n", host))
+		if len(ing.Hosts) > 0 {
+			b.WriteString("  hostnames:\n")
+			for _, host := range ing.Hosts {
+				fmt.Fprintf(&b, "    - \"%s\"\n", host)
+			}
 		}
 
 		b.WriteString(`  rules:
@@ -246,29 +326,49 @@ spec:
 		})
 	}
 
+	// Collect matching HTTPS listener sectionNames for this Ingress's TLS hosts
+	var matchedListeners []string
+	if len(ing.TLS) > 0 {
+		seen := make(map[string]bool)
+		for _, tls := range ing.TLS {
+			for _, host := range tls.Hosts {
+				if sec, ok := hostToListener[host]; ok && !seen[sec] {
+					seen[sec] = true
+					matchedListeners = append(matchedListeners, sec)
+				}
+			}
+		}
+		sort.Strings(matchedListeners)
+	}
+
 	// Generate main HTTPRoute
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
+	fmt.Fprintf(&b, `apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: %s
   namespace: %s
 spec:
   parentRefs:
-    - name: main-gateway
-      namespace: envoy-gateway-system
-`, ing.Name, ing.Namespace))
+`, ing.Name, ing.Namespace)
 
-	// Attach to HTTPS listener if TLS is configured
-	if len(ing.TLS) > 0 {
-		// Find matching section name
-		b.WriteString("      sectionName: https-1\n")
+	if len(matchedListeners) > 0 {
+		for _, sec := range matchedListeners {
+			fmt.Fprintf(&b, `    - name: main-gateway
+      namespace: envoy-gateway-system
+      sectionName: %s
+`, sec)
+		}
+	} else {
+		b.WriteString(`    - name: main-gateway
+      namespace: envoy-gateway-system
+`)
 	}
 
 	if len(ing.Hosts) > 0 {
 		b.WriteString("  hostnames:\n")
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf("    - \"%s\"\n", host))
+			fmt.Fprintf(&b, "    - \"%s\"\n", host)
 		}
 	}
 
@@ -284,26 +384,35 @@ spec:
 				matchType = "RegularExpression"
 			}
 
-			b.WriteString(fmt.Sprintf(`    - matches:
+			portVal := path.ServicePort
+			portComment := ""
+			if portVal <= 0 {
+				portVal = 80
+				if path.ServicePortName != "" {
+					portComment = fmt.Sprintf(" # TODO: Gateway API requires numeric port (source named port: %s)", path.ServicePortName)
+				}
+			}
+
+			fmt.Fprintf(&b, `    - matches:
         - path:
             type: %s
             value: %s
       backendRefs:
         - name: %s
-          port: %d
-`, matchType, path.Path, path.ServiceName, path.ServicePort))
+          port: %d%s
+`, matchType, path.Path, path.ServiceName, portVal, portComment)
 		}
 	}
 
 	// Add rewrite filter if rewrite-target is set
 	if target, ok := ing.NginxAnnotations["rewrite-target"]; ok {
-		b.WriteString(fmt.Sprintf(`      filters:
+		fmt.Fprintf(&b, `      filters:
         - type: URLRewrite
           urlRewrite:
             path:
               type: ReplacePrefixMatch
               replacePrefixMatch: %s
-`, target))
+`, target)
 	}
 
 	files = append(files, generator.GeneratedFile{
@@ -435,9 +544,9 @@ echo ""
 `)
 	for _, ing := range scan.Ingresses {
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf(`echo "Testing %s..."
+			fmt.Fprintf(&b, `echo "Testing %s..."
 curl -sk --resolve %s:443:$EG_IP https://%s/ -o /dev/null -w "  %%{http_code} %%{time_total}s\n"
-`, host, host, host))
+`, host, host, host)
 		}
 	}
 

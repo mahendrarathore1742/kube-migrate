@@ -73,13 +73,13 @@ export default function DependencyGraph({ ingressReports }: Props) {
                         {ir.name}
                       </p>
                       <p className="text-[10px] text-slate-600 mt-0.5">
-                        {ir.mappings.length} annotation{ir.mappings.length !== 1 ? 's' : ''}
+                        {(ir.mappings ?? []).length} annotation{(ir.mappings ?? []).length !== 1 ? 's' : ''}
                       </p>
                     </div>
                     <div className="flex gap-2.5 text-[10px] font-semibold">
-                      <span className="text-emerald-500">{ir.mappings.filter((m) => m.status === 'supported').length}✓</span>
-                      <span className="text-amber-500">{ir.mappings.filter((m) => m.status === 'partial').length}⚠</span>
-                      <span className="text-red-500">{ir.mappings.filter((m) => m.status === 'unsupported').length}✗</span>
+                      <span className="text-emerald-500">{(ir.mappings ?? []).filter((m) => m.status === 'supported').length}✓</span>
+                      <span className="text-amber-500">{(ir.mappings ?? []).filter((m) => m.status === 'partial').length}⚠</span>
+                      <span className="text-red-500">{(ir.mappings ?? []).filter((m) => m.status === 'unsupported').length}✗</span>
                     </div>
                   </div>
                 );
@@ -118,13 +118,10 @@ export default function DependencyGraph({ ingressReports }: Props) {
 }
 
 function extractHosts(ir: IngressReport): string[] {
-  const hosts = new Set<string>();
-  for (const m of ir.mappings) {
-    if (m.originalKey.includes('server-alias') || m.originalKey.includes('from-to-www')) {
-      hosts.add(m.originalValue);
-    }
+  if (Array.isArray(ir.hosts) && ir.hosts.length > 0) {
+    return ir.hosts.filter(Boolean);
   }
-  return [...hosts];
+  return [];
 }
 
 interface SharedAnnotation {

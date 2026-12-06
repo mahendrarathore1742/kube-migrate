@@ -1,6 +1,10 @@
 package server
 
 import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -561,5 +565,170 @@ func TestAuthMiddlewareValidToken(t *testing.T) {
 	}
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
+	}
+}
+
+func TestHandleValidateInvalidTarget(t *testing.T) {
+	srv := NewServer("", "", 8080)
+	req := httptest.NewRequest("POST", "/api/validate", strings.NewReader(`{"target":"invalid"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	srv.handleValidate(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for invalid target, got %d", w.Code)
+	}
+}
+
+func setupMockKubeServer(t *testing.T, nginxRunning, envoyRunning bool, emptyIngresses bool) string {
+	t.Helper()
+	mockK8s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/apis/networking.k8s.io/v1/ingresses":
+			if emptyIngresses {
+				_, _ = w.Write([]byte(`{"apiVersion":"networking.k8s.io/v1","kind":"IngressList","items":[]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"apiVersion":"networking.k8s.io/v1",
+				"kind":"IngressList",
+				"items":[{
+					"metadata":{"name":"web","namespace":"default","annotations":{"nginx.ingress.kubernetes.io/ssl-redirect":"true"}},
+					"spec":{"rules":[{"host":"app.example.com","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"web","port":{"number":80}}}}]}}]}
+				}]
+			}`))
+		case "/apis/apps/v1/namespaces/ingress-nginx/deployments":
+			if nginxRunning {
+				_, _ = w.Write([]byte(`{"apiVersion":"apps/v1","kind":"DeploymentList","items":[{"metadata":{"name":"ingress-nginx-controller","namespace":"ingress-nginx","labels":{"app.kubernetes.io/name":"ingress-nginx"}},"spec":{"template":{"spec":{"containers":[{"image":"controller:v1.11.0"}]}}}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"apiVersion":"apps/v1","kind":"DeploymentList","items":[]}`))
+		case "/api/v1/namespaces/ingress-nginx/pods":
+			if nginxRunning {
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"nginx-0"},"status":{"phase":"Running"}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","items":[]}`))
+		case "/api/v1/namespaces/envoy-gateway-system/pods":
+			if envoyRunning {
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"eg-0"},"status":{"phase":"Running"}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","items":[]}`))
+		default:
+			if strings.HasSuffix(r.URL.Path, "/deployments") {
+				_, _ = w.Write([]byte(`{"apiVersion":"apps/v1","kind":"DeploymentList","items":[]}`))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/pods") {
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","items":[]}`))
+				return
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockK8s.Close)
+
+	kcPath := filepath.Join(t.TempDir(), "kubeconfig")
+	kc := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    server: %s
+  name: mock
+contexts:
+- context:
+    cluster: mock
+    user: mock
+  name: mock
+current-context: mock
+users:
+- name: mock
+  user:
+    token: test
+`, mockK8s.URL)
+	if err := os.WriteFile(kcPath, []byte(kc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return kcPath
+}
+
+func TestHandlersEndToEndWithMockCluster(t *testing.T) {
+	kc := setupMockKubeServer(t, true, true, false)
+	srv := NewServer(kc, "", 8080)
+
+	// /api/scan
+	w := httptest.NewRecorder()
+	srv.handleScan(w, httptest.NewRequest("POST", "/api/scan", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleScan status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	// /api/analyze populates hosts
+	w = httptest.NewRecorder()
+	srv.handleAnalyze(w, httptest.NewRequest("POST", "/api/analyze", strings.NewReader(`{"target":"gateway-api"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleAnalyze status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"hosts":["app.example.com"]`) {
+		t.Errorf("expected hosts in analyze response, got: %s", w.Body.String())
+	}
+
+	// /api/migrate
+	w = httptest.NewRecorder()
+	srv.handleMigrate(w, httptest.NewRequest("POST", "/api/migrate", strings.NewReader(`{"target":"traefik"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleMigrate status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	// /api/download
+	w = httptest.NewRecorder()
+	srv.handleDownload(w, httptest.NewRequest("GET", "/api/download?target=gateway-api", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleDownload status = %d", w.Code)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil || len(zr.File) == 0 {
+		t.Fatalf("expected valid non-empty zip, err=%v", err)
+	}
+
+	// /api/validate (migrating phase: both nginx & envoy running)
+	w = httptest.NewRecorder()
+	srv.handleValidate(w, httptest.NewRequest("POST", "/api/validate", strings.NewReader(`{"target":"gateway-api"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleValidate status = %d", w.Code)
+	}
+	var valRes ValidationResult
+	if err := json.Unmarshal(w.Body.Bytes(), &valRes); err != nil {
+		t.Fatal(err)
+	}
+	if valRes.Phase != "migrating" || !valRes.NginxRunning || !valRes.TargetRunning {
+		t.Errorf("unexpected validation result: %+v", valRes)
+	}
+
+	// /api/apply non-manifest category returns [] (not null) for applied
+	w = httptest.NewRecorder()
+	srv.handleApply(w, httptest.NewRequest("POST", "/api/apply", strings.NewReader(`{"target":"traefik","category":"install","dryRun":true}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleApply status = %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), `"applied":null`) {
+		t.Errorf("expected non-null applied array, got: %s", w.Body.String())
+	}
+}
+
+func TestHandleAnalyzeEmptyClusterReturnsEmptyArray(t *testing.T) {
+	kc := setupMockKubeServer(t, false, false, true)
+	srv := NewServer(kc, "", 8080)
+
+	w := httptest.NewRecorder()
+	srv.handleAnalyze(w, httptest.NewRequest("POST", "/api/analyze", strings.NewReader(`{"target":"traefik"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), `"ingressReports":null`) {
+		t.Errorf("ingressReports must encode as [] not null: %s", w.Body.String())
 	}
 }
