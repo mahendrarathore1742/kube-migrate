@@ -58,11 +58,10 @@ cd web && npm run build`}</Code>
         <code>pkg/analyzer/compatibility.go</code>:
       </P>
       <Code>{`// In traefikMappings or gatewayAPIMappings
-"nginx.ingress.kubernetes.io/your-annotation": {
-    TargetKey:   "Middleware: yourMiddleware",
-    TargetValue: "How to configure it",
-    Status:      "direct",
-    Note:        "Description of the mapping",
+"your-annotation": {
+    Status:         "supported",
+    TargetResource: "Middleware (yourMiddleware)",
+    Note:           "Description of the mapping",
 },`}</Code>
 
       <P>

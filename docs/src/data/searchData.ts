@@ -122,7 +122,7 @@ export const searchIndex: SearchItem[] = [
     path: '/getting-started/quickstart#step-3',
     icon: '📁',
     snippet: 'Generate numbered YAML manifests and setup scripts.',
-    content: 'kube-migrate migrate --target gateway-api -o migration-output 00-migration-report.md 01-install 02-helm 03-gateway 04-httproutes 05-policies 06-verify.sh 07-cleanup',
+    content: 'kube-migrate migrate --target gateway-api --output-dir migration-output 00-migration-report.md 01-install 02-helm 03-gateway 04-httproutes 05-policies 06-verify.sh 07-cleanup',
     keywords: ['migrate', 'generate', 'manifests', 'output', 'yaml']
   },
   {
@@ -230,8 +230,8 @@ export const searchIndex: SearchItem[] = [
     path: '/cli',
     icon: '💻',
     snippet: 'Complete CLI command reference powered by Cobra.',
-    content: 'cli reference commands flags scan analyze migrate validate ui --kubeconfig --context --namespace --target --output --port KUBE_MIGRATE_CORS',
-    keywords: ['cli', 'commands', 'flags', 'scan', 'analyze', 'migrate', 'validate', 'ui', 'kubeconfig']
+    content: 'cli reference commands flags scan analyze migrate ui --kubeconfig --context --namespace --target --output --output-dir --port KUBE_MIGRATE_CORS KUBE_MIGRATE_TOKEN',
+    keywords: ['cli', 'commands', 'flags', 'scan', 'analyze', 'migrate', 'ui', 'kubeconfig']
   },
   {
     id: 'cli-flags',

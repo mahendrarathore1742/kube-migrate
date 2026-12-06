@@ -1,4 +1,4 @@
-import { H1, H2, P, Code, Callout, Table } from '../../components/Markdown';
+import { H1, H2, P, Callout, Table } from '../../components/Markdown';
 
 export default function Validate() {
   return (
@@ -14,7 +14,7 @@ export default function Validate() {
         headers={['Phase', 'NGINX', 'Target', 'Description']}
         rows={[
           ['pre-migration', '✅ Running', '❌ Not found', 'Ready to begin — NGINX is the only controller'],
-          ['in-progress', '✅ Running', '✅ Running', 'Both controllers active — parallel migration in progress'],
+          ['migrating', '✅ Running', '✅ Running', 'Both controllers active — parallel migration in progress'],
           ['post-migration', '❌ Not found', '✅ Running', 'Migration complete — target controller is serving traffic'],
         ]}
       />
@@ -38,7 +38,7 @@ export default function Validate() {
         </ul>
       </Callout>
 
-      <Callout type="warning" title="In-Progress">
+      <Callout type="warning" title="Migrating">
         <ul className="list-disc list-inside space-y-1 mt-1">
           <li>Apply HTTPRoutes/IngressRoutes for each service</li>
           <li>Verify traffic is reaching the new controller</li>
@@ -55,11 +55,8 @@ export default function Validate() {
         </ul>
       </Callout>
 
-      <H2 id="cli">CLI Usage</H2>
-      <Code>{`# Check migration status
-kube-migrate validate --target gateway-api`}</Code>
-
-      <H2 id="api">API Endpoint</H2>
+      <H2 id="api">Web UI &amp; API Endpoint</H2>
+      <P>Validation runs via the Web UI Validate page or the REST API:</P>
       <Table
         headers={['Method', 'Endpoint', 'Body']}
         rows={[['POST', '/api/validate', '{ "target": "gateway-api" | "traefik" }']]}

@@ -37,19 +37,17 @@ kube-migrate analyze --target traefik`}</Code>
 
       <H2 id="step-3">Step 3 — Generate Migration Files</H2>
       <Code>{`# Generate all migration files
-kube-migrate migrate --target gateway-api -o migration-output/`}</Code>
+kube-migrate migrate --target gateway-api --output-dir migration-output/`}</Code>
       <P>
         This creates a numbered directory structure with everything you need:
       </P>
       <ul className="list-disc list-inside text-slate-400 text-sm space-y-1 mb-4 ml-2">
         <li><code>00-migration-report.md</code> — Full migration overview</li>
-        <li><code>01-install-*/</code> — CRD and controller install scripts</li>
-        <li><code>02-*/</code> — Helm values and install commands</li>
-        <li><code>03-*/</code> — Gateway / IngressClass definitions</li>
-        <li><code>04-*/</code> — HTTPRoutes or IngressRoutes per service</li>
-        <li><code>05-*/</code> — Policies and middlewares</li>
-        <li><code>06-verify.sh</code> — Verification script</li>
-        <li><code>07-cleanup/</code> — NGINX removal scripts</li>
+        <li><code>01-install-gateway-api-crds/</code> &amp; <code>02-install-envoy-gateway/</code> (or <code>01-install-traefik/</code>) — Install scripts &amp; Helm values</li>
+        <li><code>03-gateway/</code> (or <code>02-middlewares/</code> + <code>03-ingresses/</code> for Traefik) — Routing &amp; middleware resources</li>
+        <li><code>04-httproutes/</code> &amp; <code>05-policies/</code> — Gateway API routes &amp; Envoy Gateway policies</li>
+        <li><code>06-verify.sh</code> (or <code>04-verify.sh</code> for Traefik) — Verification script</li>
+        <li><code>07-cleanup/</code> (or <code>06-cleanup/</code> for Traefik) — NGINX removal script</li>
       </ul>
 
       <Callout type="warning" title="Don't skip the report!">

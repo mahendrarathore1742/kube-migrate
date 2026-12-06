@@ -12,7 +12,7 @@ builds:
     env:
       - CGO_ENABLED=0
     ldflags:
-      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
+      - -s -w -X github.com/kube-migrate/kube-migrate/cmd.Version={{.Version}}
     goos:
       - linux
       - darwin
