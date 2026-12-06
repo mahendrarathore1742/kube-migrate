@@ -131,19 +131,40 @@ func convertIngress(ing networkingv1.Ingress, ignorePrefixes []string) IngressIn
 		if rule.HTTP != nil {
 			for _, path := range rule.HTTP.Paths {
 				pi := PathInfo{
-					Path:     path.Path,
-					PathType: string(*path.PathType),
+					Path: path.Path,
+				}
+				if path.PathType != nil {
+					pi.PathType = string(*path.PathType)
 				}
 				if path.Backend.Service != nil {
 					pi.ServiceName = path.Backend.Service.Name
 					if path.Backend.Service.Port.Number != 0 {
 						pi.ServicePort = path.Backend.Service.Port.Number
+					} else if path.Backend.Service.Port.Name != "" {
+						pi.ServicePortName = path.Backend.Service.Port.Name
 					}
 				}
 				ri.Paths = append(ri.Paths, pi)
 			}
 		}
 		info.Rules = append(info.Rules, ri)
+	}
+
+	// Preserve defaultBackend when no HTTP rules are present
+	if len(info.Rules) == 0 && ing.Spec.DefaultBackend != nil && ing.Spec.DefaultBackend.Service != nil {
+		pi := PathInfo{
+			Path:        "/",
+			PathType:    "Prefix",
+			ServiceName: ing.Spec.DefaultBackend.Service.Name,
+		}
+		if ing.Spec.DefaultBackend.Service.Port.Number != 0 {
+			pi.ServicePort = ing.Spec.DefaultBackend.Service.Port.Number
+		} else if ing.Spec.DefaultBackend.Service.Port.Name != "" {
+			pi.ServicePortName = ing.Spec.DefaultBackend.Service.Port.Name
+		}
+		info.Rules = append(info.Rules, RuleInfo{
+			Paths: []PathInfo{pi},
+		})
 	}
 
 	info.Complexity = classifyComplexity(info.NginxAnnotations)
