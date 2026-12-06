@@ -2,6 +2,7 @@ package traefik
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
@@ -198,8 +199,22 @@ spec:
 	}
 
 	// CORS
-	if _, ok := ing.NginxAnnotations["enable-cors"]; ok {
-		mw := fmt.Sprintf(`---
+	if ing.NginxAnnotations["enable-cors"] == "true" {
+		methods := []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
+		if raw, ok := ing.NginxAnnotations["cors-allow-methods"]; ok && strings.TrimSpace(raw) != "" {
+			methods = splitTrimCSV(raw)
+		}
+		origins := []string{"*"}
+		if raw, ok := ing.NginxAnnotations["cors-allow-origin"]; ok && strings.TrimSpace(raw) != "" {
+			origins = splitTrimCSV(raw)
+		}
+		maxAge := "86400"
+		if raw, ok := ing.NginxAnnotations["cors-max-age"]; ok && strings.TrimSpace(raw) != "" {
+			maxAge = strings.TrimSpace(raw)
+		}
+
+		var cors strings.Builder
+		fmt.Fprintf(&cors, `---
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
@@ -207,24 +222,32 @@ metadata:
   namespace: %s
 spec:
   headers:
-    accessControlAllowMethods:
-      - "GET"
-      - "POST"
-      - "PUT"
-      - "DELETE"
-      - "OPTIONS"
-    accessControlAllowOriginList:
-      - "*"
-    accessControlMaxAge: 86400`, ing.Name, ing.Namespace)
-
-		if origin, ok := ing.NginxAnnotations["cors-allow-origin"]; ok {
-			mw = strings.Replace(mw, `- "*"`, fmt.Sprintf(`- "%s"`, origin), 1)
+    accessControlAllowMethods:`, ing.Name, ing.Namespace)
+		for _, m := range methods {
+			fmt.Fprintf(&cors, "\n      - %q", m)
 		}
-		middlewares = append(middlewares, mw)
+		cors.WriteString("\n    accessControlAllowOriginList:")
+		for _, o := range origins {
+			fmt.Fprintf(&cors, "\n      - %q", o)
+		}
+		if raw, ok := ing.NginxAnnotations["cors-allow-headers"]; ok && strings.TrimSpace(raw) != "" {
+			cors.WriteString("\n    accessControlAllowHeaders:")
+			for _, h := range splitTrimCSV(raw) {
+				fmt.Fprintf(&cors, "\n      - %q", h)
+			}
+		}
+		if raw, ok := ing.NginxAnnotations["cors-expose-headers"]; ok && strings.TrimSpace(raw) != "" {
+			cors.WriteString("\n    accessControlExposeHeaders:")
+			for _, h := range splitTrimCSV(raw) {
+				fmt.Fprintf(&cors, "\n      - %q", h)
+			}
+		}
+		fmt.Fprintf(&cors, "\n    accessControlMaxAge: %s", maxAge)
+		middlewares = append(middlewares, cors.String())
 	}
 
-	// SSL redirect
-	if v, ok := ing.NginxAnnotations["ssl-redirect"]; ok && v == "true" {
+	// SSL redirect (ssl-redirect or force-ssl-redirect)
+	if ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true" {
 		middlewares = append(middlewares, fmt.Sprintf(`---
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
@@ -249,17 +272,41 @@ spec:
 	}
 }
 
+func splitTrimCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 func generateUpdatedIngress(ing scanner.IngressInfo) generator.GeneratedFile {
 	var b strings.Builder
 
-	b.WriteString(fmt.Sprintf(`apiVersion: networking.k8s.io/v1
+	fmt.Fprintf(&b, `apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: %s
   namespace: %s
   annotations:
     # Switched to Traefik
-    kubernetes.io/ingress.class: traefik`, ing.Name, ing.Namespace))
+    kubernetes.io/ingress.class: traefik`, ing.Name, ing.Namespace)
+
+	// Preserve non-NGINX annotations (e.g., cert-manager, external-dns)
+	var extraKeys []string
+	for k := range ing.Annotations {
+		if k == "kubernetes.io/ingress.class" || strings.HasPrefix(k, "nginx.ingress.kubernetes.io/") {
+			continue
+		}
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+	for _, k := range extraKeys {
+		fmt.Fprintf(&b, "\n    %s: %q", k, ing.Annotations[k])
+	}
 
 	// Add middleware annotations if any were generated
 	var mwNames []string
@@ -272,16 +319,16 @@ metadata:
 	if _, ok := ing.NginxAnnotations["auth-url"]; ok {
 		mwNames = append(mwNames, fmt.Sprintf("%s-%s-forward-auth@kubernetescrd", ing.Namespace, ing.Name))
 	}
-	if _, ok := ing.NginxAnnotations["enable-cors"]; ok {
+	if ing.NginxAnnotations["enable-cors"] == "true" {
 		mwNames = append(mwNames, fmt.Sprintf("%s-%s-cors@kubernetescrd", ing.Namespace, ing.Name))
 	}
-	if v, ok := ing.NginxAnnotations["ssl-redirect"]; ok && v == "true" {
+	if ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true" {
 		mwNames = append(mwNames, fmt.Sprintf("%s-%s-redirect-https@kubernetescrd", ing.Namespace, ing.Name))
 	}
 
 	if len(mwNames) > 0 {
-		b.WriteString(fmt.Sprintf("\n    traefik.ingress.kubernetes.io/router.middlewares: %s",
-			strings.Join(mwNames, ",")))
+		fmt.Fprintf(&b, "\n    traefik.ingress.kubernetes.io/router.middlewares: %s",
+			strings.Join(mwNames, ","))
 	}
 
 	b.WriteString("\nspec:\n  ingressClassName: traefik\n")
@@ -290,11 +337,11 @@ metadata:
 	if len(ing.TLS) > 0 {
 		b.WriteString("  tls:\n")
 		for _, tls := range ing.TLS {
-			b.WriteString(fmt.Sprintf("    - secretName: %s\n", tls.SecretName))
+			fmt.Fprintf(&b, "    - secretName: %s\n", tls.SecretName)
 			if len(tls.Hosts) > 0 {
 				b.WriteString("      hosts:\n")
 				for _, h := range tls.Hosts {
-					b.WriteString(fmt.Sprintf("        - %s\n", h))
+					fmt.Fprintf(&b, "        - %s\n", h)
 				}
 			}
 		}
@@ -304,21 +351,34 @@ metadata:
 	if len(ing.Rules) > 0 {
 		b.WriteString("  rules:\n")
 		for _, rule := range ing.Rules {
-			b.WriteString(fmt.Sprintf("    - host: %s\n", rule.Host))
+			wroteRuleHeader := false
+			if rule.Host != "" {
+				fmt.Fprintf(&b, "    - host: %s\n", rule.Host)
+				wroteRuleHeader = true
+			}
 			if len(rule.Paths) > 0 {
-				b.WriteString("      http:\n        paths:\n")
+				if wroteRuleHeader {
+					b.WriteString("      http:\n")
+				} else {
+					b.WriteString("    - http:\n")
+				}
+				b.WriteString("        paths:\n")
 				for _, p := range rule.Paths {
 					pathType := p.PathType
 					if pathType == "" {
 						pathType = "Prefix"
 					}
-					b.WriteString(fmt.Sprintf("          - path: %s\n", p.Path))
-					b.WriteString(fmt.Sprintf("            pathType: %s\n", pathType))
+					portVal := p.ServicePort
+					if portVal <= 0 {
+						portVal = 80
+					}
+					fmt.Fprintf(&b, "          - path: %s\n", p.Path)
+					fmt.Fprintf(&b, "            pathType: %s\n", pathType)
 					b.WriteString("            backend:\n")
 					b.WriteString("              service:\n")
-					b.WriteString(fmt.Sprintf("                name: %s\n", p.ServiceName))
+					fmt.Fprintf(&b, "                name: %s\n", p.ServiceName)
 					b.WriteString("                port:\n")
-					b.WriteString(fmt.Sprintf("                  number: %d\n", p.ServicePort))
+					fmt.Fprintf(&b, "                  number: %d\n", portVal)
 				}
 			}
 		}
@@ -355,9 +415,9 @@ echo ""
 
 	for _, ing := range scan.Ingresses {
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf(`echo "Testing %s..."
+			fmt.Fprintf(&b, `echo "Testing %s..."
 curl -sk --resolve %s:443:$TRAEFIK_IP https://%s/ -o /dev/null -w "  %%{http_code} %%{time_total}s\n"
-`, host, host, host))
+`, host, host, host)
 		}
 	}
 
