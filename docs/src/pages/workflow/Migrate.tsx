@@ -34,21 +34,21 @@ export default function Migrate() {
           ['00-migration-report.md', 'Full migration overview and manual steps'],
           ['01-install-traefik/', 'Helm install script + values.yaml for Traefik'],
           ['02-middlewares/', 'Traefik Middleware CRDs (rate-limit, headers, redirect, etc.)'],
-          ['03-ingressroutes/', 'One IngressRoute per Ingress, referencing the middlewares'],
+          ['03-ingresses/', 'Updated Ingress manifests referencing ingressClassName: traefik and middlewares'],
           ['04-verify.sh', 'Script to verify Traefik is working'],
-          ['05-dns-cutover.md', 'Guide for cutting DNS to Traefik'],
+          ['05-dns-migration.md', 'Guide for cutting DNS to Traefik'],
           ['06-cleanup/', 'Script to remove NGINX'],
         ]}
       />
 
       <H2 id="cli">CLI Usage</H2>
       <Code>{`# Generate Gateway API migration files
-kube-migrate migrate --target gateway-api -o output/
+kube-migrate migrate --target gateway-api --output-dir output/
 
 # Generate Traefik migration files
-kube-migrate migrate --target traefik -o output/
+kube-migrate migrate --target traefik --output-dir output/
 
-# Print to stdout (no file writing)
+# Use the default output directory (./migration)
 kube-migrate migrate --target gateway-api`}</Code>
 
       <H2 id="api">API Endpoint</H2>

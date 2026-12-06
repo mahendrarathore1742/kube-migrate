@@ -73,7 +73,7 @@ export default function APIReference() {
         rows={[
           ['Method', 'POST'],
           ['Content-Type', 'application/json'],
-          ['Body', '{ "target": "gateway-api" | "traefik", "files": [...] }'],
+          ['Body', '{ "target": "gateway-api" | "traefik", "category": "httproute" | "middleware" | "gateway" | "policy" | "ingress", "dryRun": true }'],
           ['Response', 'ApplyResponse JSON with applied/skipped lists'],
         ]}
       />
@@ -98,7 +98,8 @@ export default function APIReference() {
       <ul className="list-disc list-inside text-slate-400 text-sm space-y-2 mb-4 ml-2">
         <li><strong className="text-white">Body Size Limit</strong> — Request bodies are limited to 1 MB</li>
         <li><strong className="text-white">Request Logging</strong> — All API requests are logged with method, path, status, and duration</li>
-        <li><strong className="text-white">CORS</strong> — When <code>KUBE_MIGRATE_CORS=1</code>, permissive CORS headers are added</li>
+        <li><strong className="text-white">Authentication</strong> — When <code>KUBE_MIGRATE_TOKEN</code> is set, requires <code>Authorization: Bearer &lt;token&gt;</code> on all <code>/api/*</code> routes</li>
+        <li><strong className="text-white">CORS</strong> — When <code>KUBE_MIGRATE_CORS=1</code>, localhost CORS headers are added</li>
       </ul>
     </div>
   );
