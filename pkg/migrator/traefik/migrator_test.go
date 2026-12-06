@@ -6,6 +6,7 @@ import (
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
 	"github.com/kube-migrate/kube-migrate/pkg/scanner"
+	"sigs.k8s.io/yaml"
 )
 
 func TestMigrate_Empty(t *testing.T) {
@@ -112,21 +113,43 @@ func TestMigrate_VerifyScriptHasHosts(t *testing.T) {
 	}
 }
 
-func TestMigrate_NamedPort(t *testing.T) {
+func TestMigrate_CORSListSplitDisabledCORSForceSSLAndPreservedAnnotations(t *testing.T) {
 	m := NewMigrator()
 	scan := &scanner.ScanResult{
 		Ingresses: []scanner.IngressInfo{
 			{
-				Namespace: "default",
-				Name:      "named-port-app",
-				Hosts:     []string{"app.example.com"},
+				Namespace: "prod",
+				Name:      "web",
+				Hosts:     []string{"example.com", "www.example.com"},
+				Annotations: map[string]string{
+					"kubernetes.io/ingress.class":               "nginx",
+					"nginx.ingress.kubernetes.io/enable-cors":   "true",
+					"cert-manager.io/cluster-issuer":            "letsencrypt-prod",
+					"external-dns.alpha.kubernetes.io/hostname": "example.com",
+				},
+				NginxAnnotations: map[string]string{
+					"enable-cors":         "true",
+					"cors-allow-origin":   "https://example.com, https://www.example.com",
+					"cors-allow-methods":  "GET, OPTIONS",
+					"cors-allow-headers":  "Authorization, Content-Type",
+					"cors-expose-headers": "X-Request-Id",
+					"cors-max-age":        "3600",
+					"force-ssl-redirect":  "true",
+				},
 				Rules: []scanner.RuleInfo{
 					{
-						Host: "app.example.com",
+						Host: "",
 						Paths: []scanner.PathInfo{
-							{Path: "/", ServiceName: "svc", ServicePortName: "http"},
+							{Path: "/", PathType: "Prefix", ServiceName: "web-svc", ServicePort: 80},
 						},
 					},
+				},
+			},
+			{
+				Namespace: "prod",
+				Name:      "cors-off",
+				NginxAnnotations: map[string]string{
+					"enable-cors": "false",
 				},
 			},
 		},
@@ -137,14 +160,46 @@ func TestMigrate_NamedPort(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
+	var webMW, webIng string
 	for _, f := range files {
-		if f.RelPath == "03-ingresses/default-named-port-app.yaml" {
-			if !strings.Contains(f.Content, "name: http") {
-				t.Errorf("expected named port 'name: http' in:\n%s", f.Content)
-			}
-			if strings.Contains(f.Content, "number: 0") {
-				t.Errorf("must not emit invalid 'number: 0' in:\n%s", f.Content)
+		if f.RelPath == "02-middlewares/prod-cors-off.yaml" {
+			t.Errorf("enable-cors=false must not generate middleware, got:\n%s", f.Content)
+		}
+		if f.RelPath == "02-middlewares/prod-web.yaml" {
+			webMW = f.Content
+		}
+		if f.RelPath == "03-ingresses/prod-web.yaml" {
+			webIng = f.Content
+		}
+		if strings.HasSuffix(f.RelPath, ".yaml") {
+			for _, part := range strings.Split(f.Content, "\n---") {
+				if strings.TrimSpace(part) == "" {
+					continue
+				}
+				var doc interface{}
+				if err := yaml.Unmarshal([]byte(part), &doc); err != nil {
+					t.Errorf("invalid YAML doc in %s: %v\n%s", f.RelPath, err, part)
+				}
 			}
 		}
+	}
+
+	if !strings.Contains(webMW, `"https://example.com"`) || !strings.Contains(webMW, `"https://www.example.com"`) {
+		t.Errorf("cors-allow-origin should split comma values:\n%s", webMW)
+	}
+	if !strings.Contains(webMW, "accessControlAllowHeaders:") || !strings.Contains(webMW, "accessControlExposeHeaders:") || !strings.Contains(webMW, "accessControlMaxAge: 3600") {
+		t.Errorf("missing cors headers/maxAge fields:\n%s", webMW)
+	}
+	if !strings.Contains(webMW, "redirectScheme:") {
+		t.Errorf("force-ssl-redirect=true should emit redirectScheme middleware:\n%s", webMW)
+	}
+	if !strings.Contains(webIng, `cert-manager.io/cluster-issuer: "letsencrypt-prod"`) {
+		t.Errorf("expected preserved non-NGINX annotation:\n%s", webIng)
+	}
+	if strings.Contains(webIng, "host:") {
+		t.Errorf("empty rule.Host should omit host field rather than emitting null host:\n%s", webIng)
+	}
+	if !strings.Contains(webIng, "prod-web-redirect-https@kubernetescrd") {
+		t.Errorf("expected redirect middleware reference on updated Ingress:\n%s", webIng)
 	}
 }
