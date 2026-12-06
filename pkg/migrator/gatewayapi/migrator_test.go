@@ -6,6 +6,7 @@ import (
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
 	"github.com/kube-migrate/kube-migrate/pkg/scanner"
+	"sigs.k8s.io/yaml"
 )
 
 func TestMigrate_Empty(t *testing.T) {
@@ -86,9 +87,10 @@ func TestMigrate_GeneratesPolicies(t *testing.T) {
 				Namespace: "default",
 				Name:      "api",
 				NginxAnnotations: map[string]string{
-					"limit-rps":          "10",
-					"auth-url":           "http://auth.svc/verify",
-					"proxy-read-timeout": "60",
+					"limit-rps":             "10",
+					"auth-url":              "http://custom-auth.auth-ns.svc.cluster.local:8080/verify",
+					"auth-response-headers": "Authorization, X-User-Id",
+					"proxy-read-timeout":    "60s",
 				},
 			},
 		},
@@ -100,29 +102,72 @@ func TestMigrate_GeneratesPolicies(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	hasRateLimit := false
-	hasSecurity := false
-	hasTimeout := false
+	var trafficPolicy, securityPolicy string
+	policyCount := 0
 	for _, f := range files {
-		if strings.Contains(f.RelPath, "rate-limit") {
-			hasRateLimit = true
+		if f.Category == "policy" {
+			policyCount++
+			var doc interface{}
+			if err := yaml.Unmarshal([]byte(f.Content), &doc); err != nil {
+				t.Errorf("invalid YAML in %s: %v\n%s", f.RelPath, err, f.Content)
+			}
+		}
+		if strings.Contains(f.RelPath, "traffic-policy") {
+			trafficPolicy = f.Content
 		}
 		if strings.Contains(f.RelPath, "security") {
-			hasSecurity = true
-		}
-		if strings.Contains(f.RelPath, "timeout") {
-			hasTimeout = true
+			securityPolicy = f.Content
 		}
 	}
 
-	if !hasRateLimit {
-		t.Error("no rate limit policy generated")
+	if policyCount != 2 {
+		t.Errorf("expected 2 merged policy files (traffic-policy + security), got %d", policyCount)
 	}
-	if !hasSecurity {
-		t.Error("no security policy generated")
+	if !strings.Contains(trafficPolicy, "rateLimit:") || !strings.Contains(trafficPolicy, "timeout:") {
+		t.Errorf("expected merged BackendTrafficPolicy with rateLimit and timeout:\n%s", trafficPolicy)
 	}
-	if !hasTimeout {
-		t.Error("no timeout policy generated")
+	if !strings.Contains(trafficPolicy, "requestTimeout: 60s") || strings.Contains(trafficPolicy, "60ss") {
+		t.Errorf("expected normalized 60s timeout:\n%s", trafficPolicy)
+	}
+	if !strings.Contains(securityPolicy, "name: custom-auth") ||
+		!strings.Contains(securityPolicy, "namespace: auth-ns") ||
+		!strings.Contains(securityPolicy, "port: 8080") ||
+		!strings.Contains(securityPolicy, `path: "/verify"`) {
+		t.Errorf("expected parsed extAuth service/namespace/port/path:\n%s", securityPolicy)
+	}
+}
+
+func TestMigrate_ExternalAuthAndShortTimeout(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "demo-app",
+				Name:      "edge",
+				NginxAnnotations: map[string]string{
+					"auth-url":           "https://auth.example.com/oauth/verify",
+					"proxy-read-timeout": "2",
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	for _, f := range files {
+		if strings.Contains(f.RelPath, "traffic-policy") {
+			if !strings.Contains(f.Content, "connectTimeout: 2s") || !strings.Contains(f.Content, "requestTimeout: 2s") {
+				t.Errorf("connectTimeout must not exceed requestTimeout:\n%s", f.Content)
+			}
+		}
+		if strings.Contains(f.RelPath, "security") {
+			if !strings.Contains(f.Content, "port: 443") || !strings.Contains(f.Content, `path: "/oauth/verify"`) || !strings.Contains(f.Content, "TODO:") {
+				t.Errorf("expected external auth host warning + parsed port 443 and path:\n%s", f.Content)
+			}
+		}
 	}
 }
 
