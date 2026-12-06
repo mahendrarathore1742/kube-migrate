@@ -279,6 +279,48 @@ func TestConvertIngressIgnoresAnnotations(t *testing.T) {
 	}
 }
 
+func TestScanDetectsTraefikInTraefikSystem(t *testing.T) {
+	clientset := fake.NewSimpleClientset()
+	deploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "traefik",
+			Namespace: "traefik-system",
+			Labels: map[string]string{
+				"app.kubernetes.io/name": "traefik",
+			},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "traefik", Image: "traefik:v3.2.0"},
+					},
+				},
+			},
+		},
+	}
+	if _, err := clientset.AppsV1().Deployments("traefik-system").Create(
+		context.Background(), deploy, metav1.CreateOptions{},
+	); err != nil {
+		t.Fatalf("failed to create deployment: %v", err)
+	}
+
+	s := newScannerForTest(clientset)
+	result, err := s.Scan("")
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if result.Controller.Type != "traefik" {
+		t.Errorf("expected controller type 'traefik', got %q", result.Controller.Type)
+	}
+	if result.Controller.Namespace != "traefik-system" {
+		t.Errorf("expected namespace 'traefik-system', got %q", result.Controller.Namespace)
+	}
+	if result.Controller.Version != "v3.2.0" {
+		t.Errorf("expected version 'v3.2.0', got %q", result.Controller.Version)
+	}
+}
+
 // newScannerForTest creates a Scanner with a fake clientset for testing.
 // Note: This uses type assertion to set the concrete fake clientset.
 func newScannerForTest(clientset *fake.Clientset) *Scanner {
