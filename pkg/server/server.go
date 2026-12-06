@@ -197,6 +197,11 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Target != "traefik" && req.Target != "gateway-api" {
+		writeError(w, http.StatusBadRequest, "Target must be 'traefik' or 'gateway-api'")
+		return
+	}
+
 	sc, err := scanner.NewScanner(s.kubeconfig, s.kubecontext)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to connect to cluster: "+err.Error())
@@ -293,6 +298,11 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	if req.Target != "traefik" && req.Target != "gateway-api" {
+		writeError(w, http.StatusBadRequest, "Target must be 'traefik' or 'gateway-api'")
 		return
 	}
 
@@ -420,8 +430,8 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	var applied []string
-	var skipped []string
+	applied := []string{}
+	skipped := []string{}
 	for _, f := range files {
 		if f.Category != req.Category {
 			continue

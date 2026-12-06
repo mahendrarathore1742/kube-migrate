@@ -3,13 +3,15 @@ import { api } from '../api/client';
 import type { ScanResult, AnalysisReport, MigrateResponse, Target, ApplyResponse } from '../types';
 import FileViewer from '../components/FileViewer';
 import MigrationGaps from '../components/MigrationGaps';
+import ErrorBoundary from '../components/ErrorBoundary';
 
 interface Props {
   scanResult: ScanResult | null;
   analysisReport: AnalysisReport | null;
+  onMigrateComplete?: () => void;
 }
 
-export default function Migrate({ scanResult, analysisReport }: Props) {
+export default function Migrate({ scanResult, analysisReport, onMigrateComplete }: Props) {
   const [target, setTarget] = useState<Target>('gateway-api');
   const [outputDir, setOutputDir] = useState('./migration');
   const [loading, setLoading] = useState(false);
@@ -25,6 +27,7 @@ export default function Migrate({ scanResult, analysisReport }: Props) {
     try {
       const result = await api.migrate(target, outputDir);
       setMigrateResult(result);
+      onMigrateComplete?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Migration failed');
     } finally {
@@ -70,13 +73,11 @@ export default function Migrate({ scanResult, analysisReport }: Props) {
         { label: 'Cleanup NGINX', desc: 'Run cleanup script after monitoring', icon: '🧹', category: 'cleanup', action: 'script' as const },
       ];
 
-  const gapItems = analysisReport
-    ? analysisReport.ingressReports.flatMap((ir) =>
-        ir.mappings
-          .filter((m) => m.status !== 'supported')
-          .map((m) => ({ ingress: `${ir.namespace}/${ir.name}`, mapping: m })),
-      )
-    : [];
+  const gapItems = (analysisReport?.ingressReports ?? []).flatMap((ir) =>
+    (ir.mappings ?? [])
+      .filter((m) => m.status !== 'supported')
+      .map((m) => ({ ingress: `${ir.namespace}/${ir.name}`, mapping: m })),
+  );
 
   // Only categories that contain actual Kubernetes manifests (apiVersion + kind)
   const applyableCategories = new Set(['middleware', 'ingress', 'gateway', 'httproute', 'policy']);
@@ -141,12 +142,12 @@ export default function Migrate({ scanResult, analysisReport }: Props) {
               ) : '⚡ Generate Migration Files'}
             </button>
             {migrateResult && (
-              <a
-                href={api.downloadUrl(target)}
+              <button
+                onClick={() => api.downloadZip(target).catch((err) => setError(err instanceof Error ? err.message : 'Download failed'))}
                 className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-semibold text-sm transition-all shadow-lg shadow-indigo-500/20 flex items-center gap-2"
               >
                 📥 Download All (ZIP)
-              </a>
+              </button>
             )}
           </div>
 
@@ -302,7 +303,9 @@ export default function Migrate({ scanResult, analysisReport }: Props) {
           {/* Gaps view */}
           {migrateResult && activeTab === 'gaps' && (
             <div className="animate-fade-in">
-              <MigrationGaps gaps={gapItems} target={target} />
+              <ErrorBoundary fallbackTitle="Migration Gaps failed to render">
+                <MigrationGaps gaps={gapItems} target={target} />
+              </ErrorBoundary>
             </div>
           )}
 

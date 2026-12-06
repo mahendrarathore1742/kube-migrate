@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { ScanResult, AnalysisReport } from './types';
+import { getAuthToken, setAuthToken } from './api/client';
 import Detect from './pages/Detect';
 import Analyze from './pages/Analyze';
 import Migrate from './pages/Migrate';
@@ -20,6 +21,15 @@ export default function App() {
   const [page, setPage] = useState<Page>('detect');
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
   const [analysisReport, setAnalysisReport] = useState<AnalysisReport | null>(null);
+  const [hasGenerated, setHasGenerated] = useState(false);
+  const [hasValidated, setHasValidated] = useState(false);
+  const [tokenInput, setTokenInput] = useState(() => getAuthToken());
+  const [showTokenInput, setShowTokenInput] = useState(false);
+
+  const handleSaveToken = () => {
+    setAuthToken(tokenInput.trim());
+    setShowTokenInput(false);
+  };
 
   const currentStep = stepOrder.indexOf(page);
 
@@ -78,17 +88,49 @@ export default function App() {
             })}
           </div>
 
-          {/* GitHub link */}
-          <a
-            href="https://github.com/kube-migrate/kube-migrate"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-slate-500 hover:text-slate-300 transition-colors"
-          >
-            <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
-              <path fillRule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clipRule="evenodd" />
-            </svg>
-          </a>
+          {/* Auth token control + GitHub link */}
+          <div className="flex items-center gap-2.5">
+            {showTokenInput ? (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="password"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="Bearer token"
+                  aria-label="API Bearer token"
+                  className="px-2.5 py-1 rounded-lg bg-[#0a0a0a] border border-[#333] text-xs text-white focus:border-blue-500/50 focus:outline-none w-36"
+                />
+                <button
+                  onClick={handleSaveToken}
+                  className="px-2.5 py-1 rounded-lg bg-blue-600/20 text-blue-300 border border-blue-500/30 text-xs font-medium hover:bg-blue-600/30"
+                >
+                  Save
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setShowTokenInput(true)}
+                title="Configure API Bearer token (KUBE_MIGRATE_TOKEN)"
+                className={`px-2.5 py-1 rounded-lg border text-xs transition-colors ${
+                  tokenInput
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                    : 'border-[#222] text-slate-500 hover:text-slate-300 hover:border-[#333]'
+                }`}
+              >
+                🔑 {tokenInput ? 'Token set' : 'Auth'}
+              </button>
+            )}
+            <a
+              href="https://github.com/kube-migrate/kube-migrate"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-slate-500 hover:text-slate-300 transition-colors"
+            >
+              <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
+                <path fillRule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clipRule="evenodd" />
+              </svg>
+            </a>
+          </div>
         </div>
       </header>
 
@@ -150,8 +192,8 @@ export default function App() {
               <div className="space-y-2">
                 <StatusItem label="Cluster scanned" done={!!scanResult} />
                 <StatusItem label="Compatibility analyzed" done={!!analysisReport} />
-                <StatusItem label="Files generated" done={false} />
-                <StatusItem label="Migration validated" done={false} />
+                <StatusItem label="Files generated" done={hasGenerated} />
+                <StatusItem label="Migration validated" done={hasValidated} />
               </div>
             </div>
           </div>
@@ -196,10 +238,17 @@ export default function App() {
             />
           )}
           {page === 'migrate' && (
-            <Migrate scanResult={scanResult} analysisReport={analysisReport} />
+            <Migrate
+              scanResult={scanResult}
+              analysisReport={analysisReport}
+              onMigrateComplete={() => setHasGenerated(true)}
+            />
           )}
           {page === 'validate' && (
-            <Validate scanResult={scanResult} />
+            <Validate
+              scanResult={scanResult}
+              onValidateComplete={() => setHasValidated(true)}
+            />
           )}
         </main>
       </div>

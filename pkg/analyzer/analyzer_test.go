@@ -42,6 +42,26 @@ func TestAnalyze_EmptyIngresses(t *testing.T) {
 	if report.Summary.Total != 0 {
 		t.Errorf("expected 0 total, got %d", report.Summary.Total)
 	}
+	if report.IngressReports == nil {
+		t.Error("expected non-nil empty IngressReports slice so JSON encodes [] instead of null")
+	}
+}
+
+func TestAnalyze_PopulatesHosts(t *testing.T) {
+	a := NewAnalyzer("gateway-api")
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "default",
+				Name:      "web",
+				Hosts:     []string{"app.example.com", "www.example.com"},
+			},
+		},
+	}
+	report := a.Analyze(scan)
+	if len(report.IngressReports) != 1 || len(report.IngressReports[0].Hosts) != 2 {
+		t.Fatalf("expected 2 hosts in IngressReport, got %+v", report.IngressReports)
+	}
 }
 
 func TestAnalyze_FullyCompatible(t *testing.T) {

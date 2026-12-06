@@ -4,6 +4,7 @@ import type { ScanResult, ValidationResult, Target } from '../types';
 
 interface Props {
   scanResult: ScanResult | null;
+  onValidateComplete?: () => void;
 }
 
 const phaseConfig: Record<string, { icon: string; label: string; desc: string; color: string; glow: string; gradient: string }> = {
@@ -33,7 +34,7 @@ const phaseConfig: Record<string, { icon: string; label: string; desc: string; c
   },
 };
 
-export default function Validate({ scanResult }: Props) {
+export default function Validate({ scanResult, onValidateComplete }: Props) {
   const [target, setTarget] = useState<Target>('gateway-api');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -45,6 +46,7 @@ export default function Validate({ scanResult }: Props) {
     try {
       const r = await api.validate(target);
       setResult(r);
+      onValidateComplete?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Validation failed');
     } finally {
@@ -154,7 +156,7 @@ export default function Validate({ scanResult }: Props) {
                   Validation Checks
                 </h3>
                 <div className="space-y-2 mt-4">
-                  {result.checks.map((check, i) => (
+                  {(result.checks ?? []).map((check, i) => (
                     <div
                       key={check.name}
                       className="flex items-center gap-4 p-3.5 rounded-xl bg-[#0a0a0a] border border-[#222]/40 hover:border-[#333]/60 transition-all animate-slide-in"
@@ -187,7 +189,7 @@ export default function Validate({ scanResult }: Props) {
               </div>
 
               {/* Next steps */}
-              {result.nextSteps.length > 0 && (
+              {(result.nextSteps ?? []).length > 0 && (
                 <div className="rounded-2xl glass p-6 space-y-4">
                   <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-blue-500" />
