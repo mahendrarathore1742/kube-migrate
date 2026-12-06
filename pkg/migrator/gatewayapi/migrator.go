@@ -284,14 +284,23 @@ spec:
 				matchType = "RegularExpression"
 			}
 
-			b.WriteString(fmt.Sprintf(`    - matches:
+			portVal := path.ServicePort
+			portComment := ""
+			if portVal <= 0 {
+				portVal = 80
+				if path.ServicePortName != "" {
+					portComment = fmt.Sprintf(" # TODO: Gateway API requires numeric port (source named port: %s)", path.ServicePortName)
+				}
+			}
+
+			fmt.Fprintf(&b, `    - matches:
         - path:
             type: %s
             value: %s
       backendRefs:
         - name: %s
-          port: %d
-`, matchType, path.Path, path.ServiceName, path.ServicePort))
+          port: %d%s
+`, matchType, path.Path, path.ServiceName, portVal, portComment)
 		}
 	}
 

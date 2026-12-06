@@ -318,7 +318,13 @@ metadata:
 					b.WriteString("              service:\n")
 					b.WriteString(fmt.Sprintf("                name: %s\n", p.ServiceName))
 					b.WriteString("                port:\n")
-					b.WriteString(fmt.Sprintf("                  number: %d\n", p.ServicePort))
+					if p.ServicePort > 0 {
+						fmt.Fprintf(&b, "                  number: %d\n", p.ServicePort)
+					} else if p.ServicePortName != "" {
+						fmt.Fprintf(&b, "                  name: %s\n", p.ServicePortName)
+					} else {
+						b.WriteString("                  number: 80\n")
+					}
 				}
 			}
 		}

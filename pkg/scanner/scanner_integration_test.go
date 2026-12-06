@@ -259,10 +259,10 @@ func TestConvertIngressIgnoresAnnotations(t *testing.T) {
 			Name:      "filtered",
 			Namespace: "default",
 			Annotations: map[string]string{
-				"nginx.ingress.kubernetes.io/ssl-redirect": "true",
+				"nginx.ingress.kubernetes.io/ssl-redirect":         "true",
 				"kubectl.kubernetes.io/last-applied-configuration": "{}",
 				"meta.helm.sh/release-name":                        "my-release",
-				"custom-internal-annotation":                        "value",
+				"custom-internal-annotation":                       "value",
 			},
 		},
 	}
@@ -285,6 +285,83 @@ func newScannerForTest(clientset *fake.Clientset) *Scanner {
 	return &Scanner{
 		clientset: clientset,
 		config:    Config{},
+	}
+}
+
+func TestConvertIngressNilPathTypeAndNamedPort(t *testing.T) {
+	ingress := networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "legacy-named-port",
+			Namespace: "default",
+		},
+		Spec: networkingv1.IngressSpec{
+			Rules: []networkingv1.IngressRule{
+				{
+					Host: "legacy.example.com",
+					IngressRuleValue: networkingv1.IngressRuleValue{
+						HTTP: &networkingv1.HTTPIngressRuleValue{
+							Paths: []networkingv1.HTTPIngressPath{
+								{
+									Path:     "/",
+									PathType: nil,
+									Backend: networkingv1.IngressBackend{
+										Service: &networkingv1.IngressServiceBackend{
+											Name: "web",
+											Port: networkingv1.ServiceBackendPort{
+												Name: "http",
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	info := convertIngress(ingress, nil)
+	if len(info.Rules) != 1 || len(info.Rules[0].Paths) != 1 {
+		t.Fatalf("expected 1 rule with 1 path, got %+v", info.Rules)
+	}
+	p := info.Rules[0].Paths[0]
+	if p.PathType != "" {
+		t.Errorf("expected empty PathType when nil, got %q", p.PathType)
+	}
+	if p.ServicePort != 0 {
+		t.Errorf("expected ServicePort 0 for named port, got %d", p.ServicePort)
+	}
+	if p.ServicePortName != "http" {
+		t.Errorf("expected ServicePortName 'http', got %q", p.ServicePortName)
+	}
+}
+
+func TestConvertIngressDefaultBackend(t *testing.T) {
+	ingress := networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "default-only",
+			Namespace: "default",
+		},
+		Spec: networkingv1.IngressSpec{
+			DefaultBackend: &networkingv1.IngressBackend{
+				Service: &networkingv1.IngressServiceBackend{
+					Name: "fallback-svc",
+					Port: networkingv1.ServiceBackendPort{
+						Number: 8080,
+					},
+				},
+			},
+		},
+	}
+
+	info := convertIngress(ingress, nil)
+	if len(info.Rules) != 1 || len(info.Rules[0].Paths) != 1 {
+		t.Fatalf("expected 1 synthesized rule from DefaultBackend, got %+v", info.Rules)
+	}
+	p := info.Rules[0].Paths[0]
+	if p.ServiceName != "fallback-svc" || p.ServicePort != 8080 || p.Path != "/" {
+		t.Errorf("unexpected synthesized path: %+v", p)
 	}
 }
 
