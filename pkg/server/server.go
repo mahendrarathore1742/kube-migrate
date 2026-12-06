@@ -123,7 +123,7 @@ func spaHandler(root http.FileSystem) http.Handler {
 			fileServer.ServeHTTP(w, r)
 			return
 		}
-		f.Close()
+		_ = f.Close()
 		fileServer.ServeHTTP(w, r)
 	})
 }
@@ -132,9 +132,9 @@ func spaHandler(root http.FileSystem) http.Handler {
 // Only allows requests from localhost origins for security.
 func corsMiddleware(next http.Handler) http.Handler {
 	allowedOrigins := map[string]bool{
-		"http://localhost:5173":  true, // Vite dev server
-		"http://localhost:3000":  true, // Alternative dev port
-		"http://localhost:8080":  true, // Same origin
+		"http://localhost:5173": true, // Vite dev server
+		"http://localhost:3000": true, // Alternative dev port
+		"http://localhost:8080": true, // Same origin
 		"http://127.0.0.1:5173": true,
 		"http://127.0.0.1:3000": true,
 		"http://127.0.0.1:8080": true,
@@ -189,6 +189,11 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	if req.Target != "traefik" && req.Target != "gateway-api" {
+		writeError(w, http.StatusBadRequest, "Target must be 'traefik' or 'gateway-api'")
 		return
 	}
 
@@ -293,6 +298,11 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	if req.Target != "traefik" && req.Target != "gateway-api" {
+		writeError(w, http.StatusBadRequest, "Target must be 'traefik' or 'gateway-api'")
 		return
 	}
 
@@ -418,10 +428,10 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]interface{}{"success": false, "error": "Cannot create temp dir"})
 		return
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	var applied []string
-	var skipped []string
+	applied := []string{}
+	skipped := []string{}
 	for _, f := range files {
 		if f.Category != req.Category {
 			continue

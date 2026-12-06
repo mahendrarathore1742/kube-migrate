@@ -2,9 +2,11 @@ package gatewayapi
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
@@ -14,7 +16,7 @@ import (
 
 // Version constants with environment variable overrides.
 var (
-	gatewayAPIVersion = getEnvOrDefault("KUBE_MIGRATE_GATEWAY_API_VERSION", "v1.2.0")
+	gatewayAPIVersion   = getEnvOrDefault("KUBE_MIGRATE_GATEWAY_API_VERSION", "v1.2.0")
 	envoyGatewayVersion = getEnvOrDefault("KUBE_MIGRATE_ENVOY_GATEWAY_VERSION", "v1.3.0")
 )
 
@@ -45,12 +47,14 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	files = append(files, generateEnvoyGatewayValues())
 
 	// 3. Gateway resources
+	listeners, hostToListener := buildTLSListeners(scan)
 	files = append(files, generateGatewayClass())
-	files = append(files, generateGateway(scan))
+	files = append(files, generateGateway(listeners))
+	files = append(files, generateReferenceGrants(listeners)...)
 
 	// 4. HTTPRoutes
 	for _, ing := range scan.Ingresses {
-		routes := generateHTTPRoutes(ing)
+		routes := generateHTTPRoutes(ing, hostToListener)
 		files = append(files, routes...)
 	}
 
@@ -146,7 +150,56 @@ spec:
 	}
 }
 
-func generateGateway(scan *scanner.ScanResult) generator.GeneratedFile {
+type tlsListener struct {
+	Name            string
+	Host            string
+	SecretName      string
+	SecretNamespace string
+}
+
+func buildTLSListeners(scan *scanner.ScanResult) ([]tlsListener, map[string]string) {
+	type secretRef struct {
+		name      string
+		namespace string
+	}
+	tlsHosts := make(map[string]secretRef)
+	for _, ing := range scan.Ingresses {
+		for _, tls := range ing.TLS {
+			for _, host := range tls.Hosts {
+				if host == "" {
+					continue
+				}
+				tlsHosts[host] = secretRef{
+					name:      tls.SecretName,
+					namespace: ing.Namespace,
+				}
+			}
+		}
+	}
+
+	sortedHosts := make([]string, 0, len(tlsHosts))
+	for host := range tlsHosts {
+		sortedHosts = append(sortedHosts, host)
+	}
+	sort.Strings(sortedHosts)
+
+	listeners := make([]tlsListener, 0, len(sortedHosts))
+	hostToListener := make(map[string]string, len(sortedHosts))
+	for i, host := range sortedHosts {
+		ref := tlsHosts[host]
+		name := fmt.Sprintf("https-%d", i+1)
+		listeners = append(listeners, tlsListener{
+			Name:            name,
+			Host:            host,
+			SecretName:      ref.name,
+			SecretNamespace: ref.namespace,
+		})
+		hostToListener[host] = name
+	}
+	return listeners, hostToListener
+}
+
+func generateGateway(listeners []tlsListener) generator.GeneratedFile {
 	var b strings.Builder
 	b.WriteString(`apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -164,27 +217,8 @@ spec:
           from: All
 `)
 
-	// Add HTTPS listeners per TLS host
-	tlsHosts := make(map[string]string) // host -> secretName
-	for _, ing := range scan.Ingresses {
-		for _, tls := range ing.TLS {
-			for _, host := range tls.Hosts {
-				tlsHosts[host] = tls.SecretName
-			}
-		}
-	}
-
-	// Sort hosts for deterministic output
-	sortedHosts := make([]string, 0, len(tlsHosts))
-	for host := range tlsHosts {
-		sortedHosts = append(sortedHosts, host)
-	}
-	sort.Strings(sortedHosts)
-
-	i := 1
-	for _, host := range sortedHosts {
-		secret := tlsHosts[host]
-		b.WriteString(fmt.Sprintf(`    - name: https-%d
+	for _, l := range listeners {
+		fmt.Fprintf(&b, `    - name: %s
       protocol: HTTPS
       port: 443
       hostname: "%s"
@@ -196,8 +230,10 @@ spec:
         certificateRefs:
           - kind: Secret
             name: %s
-`, i, host, secret))
-		i++
+`, l.Name, l.Host, l.SecretName)
+		if l.SecretNamespace != "" && l.SecretNamespace != "envoy-gateway-system" {
+			fmt.Fprintf(&b, "            namespace: %s\n", l.SecretNamespace)
+		}
 	}
 
 	return generator.GeneratedFile{
@@ -208,13 +244,57 @@ spec:
 	}
 }
 
-func generateHTTPRoutes(ing scanner.IngressInfo) []generator.GeneratedFile {
+func generateReferenceGrants(listeners []tlsListener) []generator.GeneratedFile {
+	nsSet := make(map[string]bool)
+	for _, l := range listeners {
+		if l.SecretNamespace != "" && l.SecretNamespace != "envoy-gateway-system" {
+			nsSet[l.SecretNamespace] = true
+		}
+	}
+	if len(nsSet) == 0 {
+		return nil
+	}
+
+	namespaces := make([]string, 0, len(nsSet))
+	for ns := range nsSet {
+		namespaces = append(namespaces, ns)
+	}
+	sort.Strings(namespaces)
+
+	files := make([]generator.GeneratedFile, 0, len(namespaces))
+	for _, ns := range namespaces {
+		content := fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-main-gateway-secrets
+  namespace: %s
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      namespace: envoy-gateway-system
+  to:
+    - group: ""
+      kind: Secret
+`, ns)
+		files = append(files, generator.GeneratedFile{
+			RelPath:     fmt.Sprintf("03-gateway/reference-grant-%s.yaml", ns),
+			Content:     content,
+			Description: fmt.Sprintf("Allow main-gateway to reference TLS Secrets in %s", ns),
+			Category:    "gateway",
+		})
+	}
+	return files
+}
+
+func generateHTTPRoutes(ing scanner.IngressInfo, hostToListener map[string]string) []generator.GeneratedFile {
 	var files []generator.GeneratedFile
 
-	// Generate redirect route (HTTP→HTTPS) if ssl-redirect is enabled
-	if v, ok := ing.NginxAnnotations["ssl-redirect"]; ok && v == "true" {
+	// Generate redirect route (HTTP→HTTPS) if ssl-redirect or force-ssl-redirect is enabled
+	sslRedirect := ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true"
+	if sslRedirect {
 		var b strings.Builder
-		b.WriteString(fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
+		fmt.Fprintf(&b, `apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: %s-redirect
@@ -224,11 +304,13 @@ spec:
     - name: main-gateway
       namespace: envoy-gateway-system
       sectionName: http
-  hostnames:
-`, ing.Name, ing.Namespace))
+`, ing.Name, ing.Namespace)
 
-		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf("    - \"%s\"\n", host))
+		if len(ing.Hosts) > 0 {
+			b.WriteString("  hostnames:\n")
+			for _, host := range ing.Hosts {
+				fmt.Fprintf(&b, "    - \"%s\"\n", host)
+			}
 		}
 
 		b.WriteString(`  rules:
@@ -247,29 +329,49 @@ spec:
 		})
 	}
 
+	// Collect matching HTTPS listener sectionNames for this Ingress's TLS hosts
+	var matchedListeners []string
+	if len(ing.TLS) > 0 {
+		seen := make(map[string]bool)
+		for _, tls := range ing.TLS {
+			for _, host := range tls.Hosts {
+				if sec, ok := hostToListener[host]; ok && !seen[sec] {
+					seen[sec] = true
+					matchedListeners = append(matchedListeners, sec)
+				}
+			}
+		}
+		sort.Strings(matchedListeners)
+	}
+
 	// Generate main HTTPRoute
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf(`apiVersion: gateway.networking.k8s.io/v1
+	fmt.Fprintf(&b, `apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: %s
   namespace: %s
 spec:
   parentRefs:
-    - name: main-gateway
-      namespace: envoy-gateway-system
-`, ing.Name, ing.Namespace))
+`, ing.Name, ing.Namespace)
 
-	// Attach to HTTPS listener if TLS is configured
-	if len(ing.TLS) > 0 {
-		// Find matching section name
-		b.WriteString("      sectionName: https-1\n")
+	if len(matchedListeners) > 0 {
+		for _, sec := range matchedListeners {
+			fmt.Fprintf(&b, `    - name: main-gateway
+      namespace: envoy-gateway-system
+      sectionName: %s
+`, sec)
+		}
+	} else {
+		b.WriteString(`    - name: main-gateway
+      namespace: envoy-gateway-system
+`)
 	}
 
 	if len(ing.Hosts) > 0 {
 		b.WriteString("  hostnames:\n")
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf("    - \"%s\"\n", host))
+			fmt.Fprintf(&b, "    - \"%s\"\n", host)
 		}
 	}
 
@@ -290,6 +392,13 @@ spec:
 			filterYAML := ""
 			if hasRewrite {
 				matchType, matchValue, filterYAML = resolveURLRewrite(matchType, matchValue, rewriteTarget)
+			portVal := path.ServicePort
+			portComment := ""
+			if portVal <= 0 {
+				portVal = 80
+				if path.ServicePortName != "" {
+					portComment = fmt.Sprintf(" # TODO: Gateway API requires numeric port (source named port: %s)", path.ServicePortName)
+				}
 			}
 
 			fmt.Fprintf(&b, `    - matches:
@@ -304,6 +413,22 @@ spec:
 				b.WriteString(filterYAML)
 			}
 		}
+	}
+
+          port: %d%s
+`, matchType, path.Path, path.ServiceName, portVal, portComment)
+		}
+	}
+
+	// Add rewrite filter if rewrite-target is set
+	if target, ok := ing.NginxAnnotations["rewrite-target"]; ok {
+		fmt.Fprintf(&b, `      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: %s
+`, target)
 	}
 
 	files = append(files, generator.GeneratedFile{
@@ -370,38 +495,58 @@ func resolveURLRewrite(matchType, matchValue, rewriteTarget string) (string, str
 func generatePolicies(ing scanner.IngressInfo) []generator.GeneratedFile {
 	var files []generator.GeneratedFile
 
-	// Rate limit policy
-	if rps, ok := ing.NginxAnnotations["limit-rps"]; ok {
-		policy := fmt.Sprintf(`apiVersion: gateway.envoyproxy.io/v1alpha1
+	// Merge BackendTrafficPolicy (rate limit + timeout) into a single resource per HTTPRoute
+	// so Envoy Gateway does not report conflicting policies on the same targetRef.
+	rps, hasRateLimit := ing.NginxAnnotations["limit-rps"]
+	timeoutRaw, hasTimeout := ing.NginxAnnotations["proxy-read-timeout"]
+	if hasRateLimit || hasTimeout {
+		var b strings.Builder
+		fmt.Fprintf(&b, `apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: BackendTrafficPolicy
 metadata:
-  name: %s-rate-limit
+  name: %s-traffic-policy
   namespace: %s
 spec:
   targetRefs:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       name: %s
-  rateLimit:
+`, ing.Name, ing.Namespace, ing.Name)
+
+		if hasRateLimit {
+			fmt.Fprintf(&b, `  rateLimit:
     type: Local
     local:
       rules:
         - limit:
             requests: %s
             unit: Second
-`, ing.Name, ing.Namespace, ing.Name, rps)
+`, strings.TrimSpace(rps))
+		}
+
+		if hasTimeout {
+			reqSec, connectSec := normalizeTimeouts(timeoutRaw)
+			fmt.Fprintf(&b, `  timeout:
+    tcp:
+      connectTimeout: %ds
+    http:
+      requestTimeout: %ds
+`, connectSec, reqSec)
+		}
 
 		files = append(files, generator.GeneratedFile{
-			RelPath:     fmt.Sprintf("05-policies/%s-%s-rate-limit.yaml", ing.Namespace, ing.Name),
-			Content:     policy,
-			Description: fmt.Sprintf("Rate limit policy for %s/%s", ing.Namespace, ing.Name),
+			RelPath:     fmt.Sprintf("05-policies/%s-%s-traffic-policy.yaml", ing.Namespace, ing.Name),
+			Content:     b.String(),
+			Description: fmt.Sprintf("BackendTrafficPolicy for %s/%s", ing.Namespace, ing.Name),
 			Category:    "policy",
 		})
 	}
 
 	// Auth policy
 	if authURL, ok := ing.NginxAnnotations["auth-url"]; ok {
-		policy := fmt.Sprintf(`apiVersion: gateway.envoyproxy.io/v1alpha1
+		svcName, svcNS, svcPort, authPath, externalNote := parseExtAuthURL(authURL, ing.Namespace)
+		var b strings.Builder
+		fmt.Fprintf(&b, `apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy
 metadata:
   name: %s-ext-auth
@@ -414,54 +559,93 @@ spec:
   extAuth:
     http:
       backendRef:
-        name: auth-service
-        port: 80
-      path: "%s"
-`, ing.Name, ing.Namespace, ing.Name, authURL)
+        name: %s
+        port: %d
+`, ing.Name, ing.Namespace, ing.Name, svcName, svcPort)
+		if svcNS != "" && svcNS != ing.Namespace {
+			fmt.Fprintf(&b, "        namespace: %s\n", svcNS)
+		}
+		if externalNote != "" {
+			fmt.Fprintf(&b, "      %s\n", externalNote)
+		}
+		fmt.Fprintf(&b, "      path: %q\n", authPath)
 
 		if headers, ok := ing.NginxAnnotations["auth-response-headers"]; ok {
-			policy += "      headersToBackend:\n"
+			b.WriteString("      headersToBackend:\n")
 			for _, h := range strings.Split(headers, ",") {
-				policy += fmt.Sprintf("        - \"%s\"\n", strings.TrimSpace(h))
+				trimmed := strings.TrimSpace(h)
+				if trimmed != "" {
+					fmt.Fprintf(&b, "        - %q\n", trimmed)
+				}
 			}
 		}
 
 		files = append(files, generator.GeneratedFile{
 			RelPath:     fmt.Sprintf("05-policies/%s-%s-security.yaml", ing.Namespace, ing.Name),
-			Content:     policy,
+			Content:     b.String(),
 			Description: fmt.Sprintf("Security policy for %s/%s", ing.Namespace, ing.Name),
 			Category:    "policy",
 		})
 	}
 
-	// Timeout policy
-	if timeout, ok := ing.NginxAnnotations["proxy-read-timeout"]; ok {
-		policy := fmt.Sprintf(`apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: BackendTrafficPolicy
-metadata:
-  name: %s-timeout
-  namespace: %s
-spec:
-  targetRefs:
-    - group: gateway.networking.k8s.io
-      kind: HTTPRoute
-      name: %s
-  timeout:
-    tcp:
-      connectTimeout: 5s
-    http:
-      requestTimeout: %ss
-`, ing.Name, ing.Namespace, ing.Name, timeout)
+	return files
+}
 
-		files = append(files, generator.GeneratedFile{
-			RelPath:     fmt.Sprintf("05-policies/%s-%s-timeout.yaml", ing.Namespace, ing.Name),
-			Content:     policy,
-			Description: fmt.Sprintf("Timeout policy for %s/%s", ing.Namespace, ing.Name),
-			Category:    "policy",
-		})
+func normalizeTimeouts(raw string) (reqSeconds int, connectSeconds int) {
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.TrimSuffix(cleaned, "s")
+	req, err := strconv.Atoi(cleaned)
+	if err != nil || req <= 0 {
+		req = 60
+	}
+	connect := 5
+	if req < connect {
+		connect = req
+	}
+	return req, connect
+}
+
+func parseExtAuthURL(rawURL, defaultNS string) (svcName, svcNS string, port int, path, externalNote string) {
+	port = 80
+	path = "/"
+	svcName = "auth-service"
+	svcNS = defaultNS
+
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return svcName, svcNS, port, path, fmt.Sprintf("# TODO: verify extAuth backendRef for auth-url %q", rawURL)
 	}
 
-	return files
+	if u.Scheme == "https" {
+		port = 443
+	}
+	if pStr := u.Port(); pStr != "" {
+		if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 {
+			port = p
+		}
+	}
+
+	reqURI := u.RequestURI()
+	if reqURI != "" {
+		path = reqURI
+	}
+
+	host := u.Hostname()
+	parts := strings.Split(host, ".")
+	if strings.HasSuffix(host, ".svc.cluster.local") || (len(parts) >= 3 && parts[2] == "svc") {
+		svcName = parts[0]
+		svcNS = parts[1]
+	} else if len(parts) == 2 && !strings.Contains(parts[1], "com") && !strings.Contains(parts[1], "io") && !strings.Contains(parts[1], "org") && !strings.Contains(parts[1], "net") {
+		svcName = parts[0]
+		svcNS = parts[1]
+	} else if len(parts) == 1 && host != "" {
+		svcName = host
+	} else {
+		svcName = parts[0]
+		externalNote = fmt.Sprintf("# TODO: auth-url targets external host %q; point backendRef at an internal Service or ExternalName", host)
+	}
+
+	return svcName, svcNS, port, path, externalNote
 }
 
 func generateVerifyScript(scan *scanner.ScanResult) generator.GeneratedFile {
@@ -486,9 +670,9 @@ echo ""
 `)
 	for _, ing := range scan.Ingresses {
 		for _, host := range ing.Hosts {
-			b.WriteString(fmt.Sprintf(`echo "Testing %s..."
+			fmt.Fprintf(&b, `echo "Testing %s..."
 curl -sk --resolve %s:443:$EG_IP https://%s/ -o /dev/null -w "  %%{http_code} %%{time_total}s\n"
-`, host, host, host))
+`, host, host, host)
 		}
 	}
 
