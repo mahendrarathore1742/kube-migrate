@@ -33,13 +33,15 @@ Supported targets:
 }
 
 func init() {
-	analyzeCmd.Flags().StringVar(&analyzeTarget, "target", "", "Target controller: traefik|gateway-api (required)")
-	_ = analyzeCmd.MarkFlagRequired("target")
+	analyzeCmd.Flags().StringVar(&analyzeTarget, "target", "", "Target controller: traefik|gateway-api (or set in .kube-migrate.yaml)")
 	analyzeCmd.Flags().StringVarP(&outputFormat, "output", "o", "table", "Output format: table|json")
 	rootCmd.AddCommand(analyzeCmd)
 }
 
 func runAnalyze(_ *cobra.Command) error {
+	if analyzeTarget == "" {
+		return fmt.Errorf(`required flag(s) "target" not set (pass --target or set target in .kube-migrate.yaml)`)
+	}
 	if analyzeTarget != "traefik" && analyzeTarget != "gateway-api" {
 		return fmt.Errorf("invalid target %q: must be 'traefik' or 'gateway-api'", analyzeTarget)
 	}
