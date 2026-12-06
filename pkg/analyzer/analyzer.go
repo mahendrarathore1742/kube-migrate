@@ -13,6 +13,7 @@ type AnalysisReport struct {
 type IngressReport struct {
 	Namespace     string              `json:"namespace"`
 	Name          string              `json:"name"`
+	Hosts         []string            `json:"hosts,omitempty"`
 	Mappings      []AnnotationMapping `json:"mappings"`
 	OverallStatus string              `json:"overallStatus"` // ready | workaround | breaking
 }
@@ -57,12 +58,16 @@ func NewAnalyzer(target string) *Analyzer {
 
 // Analyze runs compatibility analysis on scan results.
 func (a *Analyzer) Analyze(scan *scanner.ScanResult) *AnalysisReport {
-	report := &AnalysisReport{Target: a.target}
+	report := &AnalysisReport{
+		Target:         a.target,
+		IngressReports: []IngressReport{},
+	}
 
 	for _, ing := range scan.Ingresses {
 		ir := IngressReport{
 			Namespace:     ing.Namespace,
 			Name:          ing.Name,
+			Hosts:         ing.Hosts,
 			OverallStatus: "ready",
 			Mappings:      []AnnotationMapping{},
 		}

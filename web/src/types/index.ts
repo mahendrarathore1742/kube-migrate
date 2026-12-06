@@ -53,6 +53,7 @@ export interface AnnotationMapping {
 export interface IngressReport {
   namespace: string;
   name: string;
+  hosts?: string[];
   mappings: AnnotationMapping[];
   overallStatus: 'ready' | 'workaround' | 'breaking';
 }
@@ -95,6 +96,7 @@ export interface ApplyResponse {
   output: string;
   dryRun: boolean;
   applied: string[];
+  skipped?: string[];
   error?: string;
 }
 

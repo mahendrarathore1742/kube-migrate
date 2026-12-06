@@ -117,8 +117,8 @@ export default function MigrationGaps({ gaps, target }: Props) {
           </p>
           {r.output && <pre className="code-block mt-2 max-h-48 overflow-y-auto text-xs">{r.output}</pre>}
           {r.error && <p className="text-xs text-red-400 mt-1">{r.error}</p>}
-          {r.applied.length > 0 && (
-            <p className="text-xs text-slate-500 mt-2">Applied: {r.applied.join(', ')}</p>
+          {(r.applied ?? []).length > 0 && (
+            <p className="text-xs text-slate-500 mt-2">Applied: {(r.applied ?? []).join(', ')}</p>
           )}
         </div>
       ))}
