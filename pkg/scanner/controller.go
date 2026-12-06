@@ -17,6 +17,7 @@ func (s *Scanner) detectController(ctx context.Context) (ControllerInfo, error) 
 	namespaces := []string{
 		"ingress-nginx",
 		"traefik",
+		"traefik-system",
 		"envoy-gateway-system",
 		"kube-system",
 		"default",
