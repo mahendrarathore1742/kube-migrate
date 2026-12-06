@@ -6,6 +6,7 @@ import (
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
 	"github.com/kube-migrate/kube-migrate/pkg/scanner"
+	"sigs.k8s.io/yaml"
 )
 
 func TestMigrate_Empty(t *testing.T) {
@@ -154,6 +155,85 @@ func TestMigrate_GatewayHasTLSListeners(t *testing.T) {
 			}
 			if !strings.Contains(f.Content, "app-tls") {
 				t.Error("gateway missing TLS secret ref")
+			}
+			if !strings.Contains(f.Content, "namespace: default") {
+				t.Error("gateway missing cross-namespace TLS secret namespace")
+			}
+		}
+	}
+}
+
+func TestMigrate_MatchesCorrectHTTPSListenersAndReferenceGrant(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace:        "app-a",
+				Name:             "alpha",
+				Hosts:            []string{"alpha.example.com"},
+				NginxAnnotations: map[string]string{"force-ssl-redirect": "true"},
+				TLS: []scanner.TLSInfo{
+					{Hosts: []string{"alpha.example.com"}, SecretName: "alpha-tls"},
+				},
+			},
+			{
+				Namespace: "app-b",
+				Name:      "beta",
+				Hosts:     []string{"beta.example.com", "www.beta.example.com"},
+				TLS: []scanner.TLSInfo{
+					{Hosts: []string{"beta.example.com", "www.beta.example.com"}, SecretName: "beta-tls"},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var gwContent, alphaRoute, alphaRedirect, betaRoute string
+	hasGrantA, hasGrantB := false, false
+	for _, f := range files {
+		switch f.RelPath {
+		case "03-gateway/gateway.yaml":
+			gwContent = f.Content
+		case "03-gateway/reference-grant-app-a.yaml":
+			hasGrantA = strings.Contains(f.Content, "kind: ReferenceGrant") && strings.Contains(f.Content, "namespace: app-a")
+		case "03-gateway/reference-grant-app-b.yaml":
+			hasGrantB = strings.Contains(f.Content, "kind: ReferenceGrant") && strings.Contains(f.Content, "namespace: app-b")
+		case "04-httproutes/app-a-alpha.yaml":
+			alphaRoute = f.Content
+		case "04-httproutes/app-a-alpha-redirect.yaml":
+			alphaRedirect = f.Content
+		case "04-httproutes/app-b-beta.yaml":
+			betaRoute = f.Content
+		}
+	}
+
+	if !hasGrantA || !hasGrantB {
+		t.Errorf("expected ReferenceGrant files for app-a (%v) and app-b (%v)", hasGrantA, hasGrantB)
+	}
+	if !strings.Contains(gwContent, "https-1") || !strings.Contains(gwContent, "https-2") || !strings.Contains(gwContent, "https-3") {
+		t.Errorf("expected 3 HTTPS listeners in gateway.yaml:\n%s", gwContent)
+	}
+	if !strings.Contains(alphaRoute, "sectionName: https-1") {
+		t.Errorf("alpha route should bind to https-1, got:\n%s", alphaRoute)
+	}
+	if !strings.Contains(alphaRedirect, "RequestRedirect") {
+		t.Errorf("force-ssl-redirect should emit redirect route, got:\n%s", alphaRedirect)
+	}
+	if strings.Contains(betaRoute, "sectionName: https-1") {
+		t.Errorf("beta route must NOT hardcode sectionName: https-1:\n%s", betaRoute)
+	}
+	if !strings.Contains(betaRoute, "sectionName: https-2") || !strings.Contains(betaRoute, "sectionName: https-3") {
+		t.Errorf("beta route should bind to https-2 and https-3:\n%s", betaRoute)
+	}
+	for _, f := range files {
+		if strings.HasSuffix(f.RelPath, ".yaml") {
+			var doc interface{}
+			if err := yaml.Unmarshal([]byte(f.Content), &doc); err != nil {
+				t.Errorf("invalid YAML in %s: %v\n%s", f.RelPath, err, f.Content)
 			}
 		}
 	}
