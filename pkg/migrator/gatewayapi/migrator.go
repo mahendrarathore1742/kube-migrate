@@ -392,6 +392,7 @@ spec:
 			filterYAML := ""
 			if hasRewrite {
 				matchType, matchValue, filterYAML = resolveURLRewrite(matchType, matchValue, rewriteTarget)
+			}
 			portVal := path.ServicePort
 			portComment := ""
 			if portVal <= 0 {
@@ -407,28 +408,12 @@ spec:
             value: %s
       backendRefs:
         - name: %s
-          port: %d
-`, matchType, matchValue, path.ServiceName, path.ServicePort)
+          port: %d%s
+`, matchType, matchValue, path.ServiceName, portVal, portComment)
 			if filterYAML != "" {
 				b.WriteString(filterYAML)
 			}
 		}
-	}
-
-          port: %d%s
-`, matchType, path.Path, path.ServiceName, portVal, portComment)
-		}
-	}
-
-	// Add rewrite filter if rewrite-target is set
-	if target, ok := ing.NginxAnnotations["rewrite-target"]; ok {
-		fmt.Fprintf(&b, `      filters:
-        - type: URLRewrite
-          urlRewrite:
-            path:
-              type: ReplacePrefixMatch
-              replacePrefixMatch: %s
-`, target)
 	}
 
 	files = append(files, generator.GeneratedFile{
