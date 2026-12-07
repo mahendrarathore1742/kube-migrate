@@ -2,6 +2,7 @@ package traefik
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -36,9 +37,13 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 		}
 	}
 
-	// 3. Updated ingresses
+	// 3. Updated ingresses (or Traefik IngressRoutes for regex paths)
 	for _, ing := range scan.Ingresses {
-		files = append(files, generateUpdatedIngress(ing))
+		if usesRegexRouting(ing) {
+			files = append(files, generateIngressRoute(ing))
+		} else {
+			files = append(files, generateUpdatedIngress(ing))
+		}
 	}
 
 	// 4. Verify script
@@ -284,6 +289,213 @@ func splitTrimCSV(raw string) []string {
 	return out
 }
 
+func preservedAnnotations(ing scanner.IngressInfo) []string {
+	var extraKeys []string
+	for k := range ing.Annotations {
+		if k == "kubernetes.io/ingress.class" || strings.HasPrefix(k, "nginx.ingress.kubernetes.io/") {
+			continue
+		}
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+	return extraKeys
+}
+
+func middlewareBaseNames(ing scanner.IngressInfo, includeRedirect bool) []string {
+	var names []string
+	if _, ok := ing.NginxAnnotations["limit-rps"]; ok {
+		names = append(names, ing.Name+"-rate-limit")
+	}
+	if _, ok := ing.NginxAnnotations["whitelist-source-range"]; ok {
+		names = append(names, ing.Name+"-ip-allowlist")
+	}
+	if _, ok := ing.NginxAnnotations["auth-url"]; ok {
+		names = append(names, ing.Name+"-forward-auth")
+	}
+	if ing.NginxAnnotations["enable-cors"] == "true" {
+		names = append(names, ing.Name+"-cors")
+	}
+	if includeRedirect && (ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true") {
+		names = append(names, ing.Name+"-redirect-https")
+	}
+	return names
+}
+
+func isRegexPath(path string) bool {
+	return strings.ContainsAny(path, "()|[]^$") || strings.Contains(path, ".*")
+}
+
+func usesRegexRouting(ing scanner.IngressInfo) bool {
+	if ing.NginxAnnotations["use-regex"] == "true" {
+		return true
+	}
+	for _, rule := range ing.Rules {
+		for _, p := range rule.Paths {
+			if isRegexPath(p.Path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func traefikMatchRule(host, path, pathType string) string {
+	var parts []string
+	if host != "" {
+		if strings.HasPrefix(host, "*.") {
+			parts = append(parts, fmt.Sprintf("HostRegexp(`^[^.]+%s$`)", regexp.QuoteMeta(host[1:])))
+		} else {
+			parts = append(parts, fmt.Sprintf("Host(`%s`)", host))
+		}
+	}
+
+	p := path
+	if p == "" {
+		p = "/"
+	}
+	switch {
+	case isRegexPath(p):
+		expr := p
+		if !strings.HasPrefix(expr, "^") {
+			expr = "^" + expr
+		}
+		parts = append(parts, fmt.Sprintf("PathRegexp(`%s`)", expr))
+	case pathType == "Exact":
+		parts = append(parts, fmt.Sprintf("Path(`%s`)", p))
+	default:
+		parts = append(parts, fmt.Sprintf("PathPrefix(`%s`)", p))
+	}
+
+	return strings.Join(parts, " && ")
+}
+
+type ingressRouteEntry struct {
+	Host        string
+	Match       string
+	ServiceName string
+	Port        string
+}
+
+func formatTraefikPort(p scanner.PathInfo) string {
+	if p.ServicePort > 0 {
+		return fmt.Sprintf("%d", p.ServicePort)
+	}
+	if p.ServicePortName != "" {
+		return p.ServicePortName
+	}
+	return "80"
+}
+
+func tlsSecretForHost(ing scanner.IngressInfo, host string) string {
+	if len(ing.TLS) == 0 {
+		return ""
+	}
+	for _, tls := range ing.TLS {
+		for _, h := range tls.Hosts {
+			if h == host {
+				return tls.SecretName
+			}
+		}
+	}
+	return ing.TLS[0].SecretName
+}
+
+func writeIngressRouteDoc(b *strings.Builder, name, namespace string, annotations map[string]string, extraKeys []string, entryPoints []string, routes []ingressRouteEntry, mwNames []string, tlsEnabled bool, tlsSecret string) {
+	b.WriteString("---\napiVersion: traefik.io/v1alpha1\nkind: IngressRoute\nmetadata:\n")
+	fmt.Fprintf(b, "  name: %s\n  namespace: %s\n", name, namespace)
+	if len(extraKeys) > 0 {
+		b.WriteString("  annotations:\n")
+		for _, k := range extraKeys {
+			fmt.Fprintf(b, "    %s: %q\n", k, annotations[k])
+		}
+	}
+	b.WriteString("spec:\n  entryPoints:\n")
+	for _, ep := range entryPoints {
+		fmt.Fprintf(b, "    - %s\n", ep)
+	}
+	if len(routes) == 0 {
+		b.WriteString("  routes: []\n")
+	} else {
+		b.WriteString("  routes:\n")
+		for _, r := range routes {
+			fmt.Fprintf(b, "    - match: %q\n      kind: Rule\n", r.Match)
+			if len(mwNames) > 0 {
+				b.WriteString("      middlewares:\n")
+				for _, mw := range mwNames {
+					fmt.Fprintf(b, "        - name: %s\n          namespace: %s\n", mw, namespace)
+				}
+			}
+			b.WriteString("      services:\n")
+			fmt.Fprintf(b, "        - name: %s\n          port: %s\n", r.ServiceName, r.Port)
+		}
+	}
+	if tlsEnabled {
+		if tlsSecret != "" {
+			fmt.Fprintf(b, "  tls:\n    secretName: %s\n", tlsSecret)
+		} else {
+			b.WriteString("  tls: {}\n")
+		}
+	}
+}
+
+func generateIngressRoute(ing scanner.IngressInfo) generator.GeneratedFile {
+	var routes []ingressRouteEntry
+	for _, rule := range ing.Rules {
+		for _, p := range rule.Paths {
+			routes = append(routes, ingressRouteEntry{
+				Host:        rule.Host,
+				Match:       traefikMatchRule(rule.Host, p.Path, p.PathType),
+				ServiceName: p.ServiceName,
+				Port:        formatTraefikPort(p),
+			})
+		}
+	}
+
+	extraKeys := preservedAnnotations(ing)
+	sslRedirect := ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true"
+	hasTLS := len(ing.TLS) > 0
+	nonRedirectMWs := middlewareBaseNames(ing, false)
+
+	var b strings.Builder
+	if sslRedirect {
+		writeIngressRouteDoc(&b, ing.Name+"-redirect", ing.Namespace, ing.Annotations, extraKeys,
+			[]string{"web"}, routes, []string{ing.Name + "-redirect-https"}, false, "")
+	}
+
+	if sslRedirect || hasTLS {
+		var secretOrder []string
+		bySecret := make(map[string][]ingressRouteEntry)
+		for _, r := range routes {
+			sec := tlsSecretForHost(ing, r.Host)
+			if _, seen := bySecret[sec]; !seen {
+				secretOrder = append(secretOrder, sec)
+			}
+			bySecret[sec] = append(bySecret[sec], r)
+		}
+		if len(secretOrder) == 0 {
+			secretOrder = append(secretOrder, tlsSecretForHost(ing, ""))
+		}
+		for i, sec := range secretOrder {
+			routeName := ing.Name
+			if i > 0 {
+				routeName = fmt.Sprintf("%s-%d", ing.Name, i+1)
+			}
+			writeIngressRouteDoc(&b, routeName, ing.Namespace, ing.Annotations, extraKeys,
+				[]string{"websecure"}, bySecret[sec], nonRedirectMWs, true, sec)
+		}
+	} else {
+		writeIngressRouteDoc(&b, ing.Name, ing.Namespace, ing.Annotations, extraKeys,
+			[]string{"web"}, routes, nonRedirectMWs, false, "")
+	}
+
+	return generator.GeneratedFile{
+		RelPath:     fmt.Sprintf("03-ingresses/%s-%s.yaml", ing.Namespace, ing.Name),
+		Content:     b.String(),
+		Description: fmt.Sprintf("Traefik IngressRoute for %s/%s (regex routing)", ing.Namespace, ing.Name),
+		Category:    "ingress",
+	}
+}
+
 func generateUpdatedIngress(ing scanner.IngressInfo) generator.GeneratedFile {
 	var b strings.Builder
 
@@ -297,34 +509,14 @@ metadata:
     kubernetes.io/ingress.class: traefik`, ing.Name, ing.Namespace)
 
 	// Preserve non-NGINX annotations (e.g., cert-manager, external-dns)
-	var extraKeys []string
-	for k := range ing.Annotations {
-		if k == "kubernetes.io/ingress.class" || strings.HasPrefix(k, "nginx.ingress.kubernetes.io/") {
-			continue
-		}
-		extraKeys = append(extraKeys, k)
-	}
-	sort.Strings(extraKeys)
-	for _, k := range extraKeys {
+	for _, k := range preservedAnnotations(ing) {
 		fmt.Fprintf(&b, "\n    %s: %q", k, ing.Annotations[k])
 	}
 
 	// Add middleware annotations if any were generated
 	var mwNames []string
-	if _, ok := ing.NginxAnnotations["limit-rps"]; ok {
-		mwNames = append(mwNames, fmt.Sprintf("%s-%s-rate-limit@kubernetescrd", ing.Namespace, ing.Name))
-	}
-	if _, ok := ing.NginxAnnotations["whitelist-source-range"]; ok {
-		mwNames = append(mwNames, fmt.Sprintf("%s-%s-ip-allowlist@kubernetescrd", ing.Namespace, ing.Name))
-	}
-	if _, ok := ing.NginxAnnotations["auth-url"]; ok {
-		mwNames = append(mwNames, fmt.Sprintf("%s-%s-forward-auth@kubernetescrd", ing.Namespace, ing.Name))
-	}
-	if ing.NginxAnnotations["enable-cors"] == "true" {
-		mwNames = append(mwNames, fmt.Sprintf("%s-%s-cors@kubernetescrd", ing.Namespace, ing.Name))
-	}
-	if ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true" {
-		mwNames = append(mwNames, fmt.Sprintf("%s-%s-redirect-https@kubernetescrd", ing.Namespace, ing.Name))
+	for _, base := range middlewareBaseNames(ing, true) {
+		mwNames = append(mwNames, fmt.Sprintf("%s-%s@kubernetescrd", ing.Namespace, base))
 	}
 
 	if len(mwNames) > 0 {
