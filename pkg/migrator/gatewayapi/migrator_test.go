@@ -157,17 +157,46 @@ func TestMigrate_ExternalAuthAndShortTimeout(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
+	var sawValues, sawBackend, sawSecurity bool
 	for _, f := range files {
+		if strings.HasSuffix(f.RelPath, ".yaml") {
+			var doc interface{}
+			if err := yaml.Unmarshal([]byte(f.Content), &doc); err != nil {
+				t.Errorf("invalid YAML in %s: %v\n%s", f.RelPath, err, f.Content)
+			}
+		}
+		if f.RelPath == "02-install-envoy-gateway/values.yaml" {
+			sawValues = true
+			if !strings.Contains(f.Content, "enableBackend: true") {
+				t.Errorf("Envoy Gateway values.yaml should enable Backend API:\n%s", f.Content)
+			}
+		}
 		if strings.Contains(f.RelPath, "traffic-policy") {
 			if !strings.Contains(f.Content, "connectTimeout: 2s") || !strings.Contains(f.Content, "requestTimeout: 2s") {
 				t.Errorf("connectTimeout must not exceed requestTimeout:\n%s", f.Content)
 			}
 		}
-		if strings.Contains(f.RelPath, "security") {
-			if !strings.Contains(f.Content, "port: 443") || !strings.Contains(f.Content, `path: "/oauth/verify"`) || !strings.Contains(f.Content, "TODO:") {
-				t.Errorf("expected external auth host warning + parsed port 443 and path:\n%s", f.Content)
+		if f.RelPath == "05-policies/demo-app-edge-ext-auth-backend.yaml" {
+			sawBackend = true
+			if !strings.Contains(f.Content, "kind: Backend") ||
+				!strings.Contains(f.Content, "hostname: auth.example.com") ||
+				!strings.Contains(f.Content, "port: 443") {
+				t.Errorf("expected Backend manifest for external auth-url:\n%s", f.Content)
 			}
 		}
+		if strings.Contains(f.RelPath, "security") {
+			sawSecurity = true
+			if !strings.Contains(f.Content, "kind: Backend") ||
+				!strings.Contains(f.Content, "name: edge-ext-auth") ||
+				!strings.Contains(f.Content, "port: 443") ||
+				!strings.Contains(f.Content, `path: "/oauth/verify"`) ||
+				!strings.Contains(f.Content, "TODO:") {
+				t.Errorf("expected Backend ref + TODO warning + parsed port 443 and path:\n%s", f.Content)
+			}
+		}
+	}
+	if !sawValues || !sawBackend || !sawSecurity {
+		t.Errorf("expected values (%v), backend (%v), and security (%v) files", sawValues, sawBackend, sawSecurity)
 	}
 }
 
@@ -454,5 +483,41 @@ func TestMigrate_InstallScriptsAvoidCRDConflict(t *testing.T) {
 	}
 	if !strings.Contains(helmScript, "helm upgrade --install") || !strings.Contains(helmScript, "--skip-crds") {
 		t.Errorf("Envoy Gateway install script should use helm upgrade --install with --skip-crds:\n%s", helmScript)
+	}
+}
+
+func TestMigrate_ExternalAuthIPBackend(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "default",
+				Name:      "ip-auth",
+				NginxAnnotations: map[string]string{
+					"auth-url": "http://192.0.2.10:8080/check",
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var backendYAML, securityYAML string
+	for _, f := range files {
+		if f.RelPath == "05-policies/default-ip-auth-ext-auth-backend.yaml" {
+			backendYAML = f.Content
+		}
+		if f.RelPath == "05-policies/default-ip-auth-security.yaml" {
+			securityYAML = f.Content
+		}
+	}
+	if !strings.Contains(backendYAML, "address: 192.0.2.10") || !strings.Contains(backendYAML, "port: 8080") {
+		t.Errorf("expected IP Backend endpoint for IP auth-url, got:\n%s", backendYAML)
+	}
+	if !strings.Contains(securityYAML, "kind: Backend") || !strings.Contains(securityYAML, "name: ip-auth-ext-auth") {
+		t.Errorf("expected SecurityPolicy referencing ip-auth-ext-auth Backend, got:\n%s", securityYAML)
 	}
 }
