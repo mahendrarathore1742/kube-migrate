@@ -276,3 +276,141 @@ func TestMigrate_TraefikHelmValuesSchema(t *testing.T) {
 		t.Errorf("expected accessLog.enabled=true")
 	}
 }
+
+func TestMigrate_RegexIngressProducesIngressRoute(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "ecommerce",
+				Name:      "regex-shop",
+				Hosts:     []string{"*.shop.example.com"},
+				TLS: []scanner.TLSInfo{
+					{Hosts: []string{"*.shop.example.com"}, SecretName: "shop-tls"},
+				},
+				NginxAnnotations: map[string]string{
+					"use-regex":    "true",
+					"ssl-redirect": "true",
+					"limit-rps":    "50",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host: "*.shop.example.com",
+						Paths: []scanner.PathInfo{
+							{Path: "/", PathType: "Prefix", ServiceName: "frontend", ServicePort: 80},
+							{Path: "/api(/|$)(.*)", PathType: "ImplementationSpecific", ServiceName: "api", ServicePort: 8080},
+							{Path: "/health", PathType: "Exact", ServiceName: "health", ServicePortName: "http"},
+						},
+					},
+				},
+			},
+			{
+				Namespace: "default",
+				Name:      "plain-regex-path",
+				Rules: []scanner.RuleInfo{
+					{
+						Host: "ws.example.com",
+						Paths: []scanner.PathInfo{
+							{Path: "^/socket.io(/|$)(.*)", PathType: "ImplementationSpecific", ServiceName: "ws-svc", ServicePort: 80},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "traefik"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	type parsedIR struct {
+		APIVersion string `json:"apiVersion"`
+		Kind       string `json:"kind"`
+		Metadata   struct {
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+		Spec struct {
+			EntryPoints []string `json:"entryPoints"`
+			Routes      []struct {
+				Match       string `json:"match"`
+				Kind        string `json:"kind"`
+				Middlewares []struct {
+					Name      string `json:"name"`
+					Namespace string `json:"namespace"`
+				} `json:"middlewares"`
+				Services []struct {
+					Name string      `json:"name"`
+					Port interface{} `json:"port"`
+				} `json:"services"`
+			} `json:"routes"`
+			TLS *struct {
+				SecretName string `json:"secretName"`
+			} `json:"tls"`
+		} `json:"spec"`
+	}
+
+	var sawShop, sawPlain bool
+	for _, f := range files {
+		if f.RelPath == "03-ingresses/ecommerce-regex-shop.yaml" {
+			sawShop = true
+			var docs []parsedIR
+			for _, part := range strings.Split(f.Content, "\n---") {
+				if strings.TrimSpace(part) == "" {
+					continue
+				}
+				var ir parsedIR
+				if err := yaml.Unmarshal([]byte(part), &ir); err != nil {
+					t.Fatalf("invalid YAML in %s: %v\n%s", f.RelPath, err, part)
+				}
+				docs = append(docs, ir)
+			}
+			if len(docs) != 2 {
+				t.Fatalf("expected 2 IngressRoute docs (web redirect + websecure), got %d:\n%s", len(docs), f.Content)
+			}
+
+			redir, mainIR := docs[0], docs[1]
+			if redir.Kind != "IngressRoute" || redir.APIVersion != "traefik.io/v1alpha1" {
+				t.Errorf("expected traefik.io/v1alpha1 IngressRoute, got %s %s", redir.APIVersion, redir.Kind)
+			}
+			if len(redir.Spec.EntryPoints) != 1 || redir.Spec.EntryPoints[0] != "web" {
+				t.Errorf("redirect IngressRoute should bind web entrypoint, got %v", redir.Spec.EntryPoints)
+			}
+			if len(redir.Spec.Routes[0].Middlewares) != 1 || redir.Spec.Routes[0].Middlewares[0].Name != "regex-shop-redirect-https" {
+				t.Errorf("redirect route should attach redirect-https middleware, got %+v", redir.Spec.Routes[0].Middlewares)
+			}
+			if mainIR.Spec.EntryPoints[0] != "websecure" || mainIR.Spec.TLS == nil || mainIR.Spec.TLS.SecretName != "shop-tls" {
+				t.Errorf("main IngressRoute should bind websecure with shop-tls, got %+v", mainIR.Spec)
+			}
+			if len(mainIR.Spec.Routes[0].Middlewares) != 1 || mainIR.Spec.Routes[0].Middlewares[0].Name != "regex-shop-rate-limit" {
+				t.Errorf("main route should attach only rate-limit middleware (not redirect-https), got %+v", mainIR.Spec.Routes[0].Middlewares)
+			}
+			if !strings.Contains(mainIR.Spec.Routes[0].Match, "HostRegexp(`^[^.]+\\.shop\\.example\\.com$`)") || !strings.Contains(mainIR.Spec.Routes[0].Match, "PathPrefix(`/`)") {
+				t.Errorf("unexpected root match: %s", mainIR.Spec.Routes[0].Match)
+			}
+			if !strings.Contains(mainIR.Spec.Routes[1].Match, "PathRegexp(`^/api(/|$)(.*)`)") {
+				t.Errorf("expected PathRegexp for regex path, got: %s", mainIR.Spec.Routes[1].Match)
+			}
+			if !strings.Contains(mainIR.Spec.Routes[2].Match, "Path(`/health`)") || mainIR.Spec.Routes[2].Services[0].Port != "http" {
+				t.Errorf("expected Exact Path(`/health`) with named port http, got: %+v", mainIR.Spec.Routes[2])
+			}
+		}
+		if f.RelPath == "03-ingresses/default-plain-regex-path.yaml" {
+			sawPlain = true
+			var ir parsedIR
+			if err := yaml.Unmarshal([]byte(f.Content), &ir); err != nil {
+				t.Fatalf("invalid YAML: %v\n%s", err, f.Content)
+			}
+			if ir.Kind != "IngressRoute" || ir.Spec.TLS != nil || ir.Spec.EntryPoints[0] != "web" {
+				t.Errorf("expected non-TLS HTTP IngressRoute, got %+v", ir)
+			}
+			if !strings.Contains(ir.Spec.Routes[0].Match, "PathRegexp(`^/socket.io(/|$)(.*)`)") {
+				t.Errorf("should not double-prepend ^ on already anchored regex, got %s", ir.Spec.Routes[0].Match)
+			}
+		}
+	}
+	if !sawShop || !sawPlain {
+		t.Errorf("expected both IngressRoute files to be generated (sawShop=%v, sawPlain=%v)", sawShop, sawPlain)
+	}
+}
