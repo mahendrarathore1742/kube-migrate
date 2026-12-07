@@ -2,6 +2,7 @@ package gatewayapi
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -134,6 +135,8 @@ func generateEnvoyGatewayValues() generator.GeneratedFile {
 		Content: `# Envoy Gateway Helm values
 config:
   envoyGateway:
+    extensionApis:
+      enableBackend: true
     logging:
       level:
         default: info
@@ -537,7 +540,13 @@ spec:
 
 	// Auth policy
 	if authURL, ok := ing.NginxAnnotations["auth-url"]; ok {
-		svcName, svcNS, svcPort, authPath, externalNote := parseExtAuthURL(authURL, ing.Namespace)
+		target := parseExtAuthURL(authURL, ing.Namespace)
+		backendName := target.ServiceName
+		if target.IsExternal {
+			backendName = fmt.Sprintf("%s-ext-auth", ing.Name)
+			files = append(files, generateExtAuthBackend(ing, backendName, target))
+		}
+
 		var b strings.Builder
 		fmt.Fprintf(&b, `apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy
@@ -551,17 +560,28 @@ spec:
       name: %s
   extAuth:
     http:
-      backendRef:
-        name: %s
-        port: %d
-`, ing.Name, ing.Namespace, ing.Name, svcName, svcPort)
-		if svcNS != "" && svcNS != ing.Namespace {
-			fmt.Fprintf(&b, "        namespace: %s\n", svcNS)
+      backendRefs:
+`, ing.Name, ing.Namespace, ing.Name)
+		if target.IsExternal {
+			fmt.Fprintf(&b, `        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: %s
+          port: %d
+`, backendName, target.Port)
+		} else {
+			fmt.Fprintf(&b, `        - name: %s
+          port: %d
+`, backendName, target.Port)
+			if target.Namespace != "" && target.Namespace != ing.Namespace {
+				fmt.Fprintf(&b, "          namespace: %s\n", target.Namespace)
+			}
 		}
-		if externalNote != "" {
-			fmt.Fprintf(&b, "      %s\n", externalNote)
+		if target.Note != "" {
+			fmt.Fprintf(&b, "      %s\n", target.Note)
+		} else if target.IsExternal && target.IsHTTPS {
+			fmt.Fprintf(&b, "      # TODO: external HTTPS auth-url %q uses Backend %s; configure BackendTLSPolicy if upstream TLS verification is required\n", authURL, backendName)
 		}
-		fmt.Fprintf(&b, "      path: %q\n", authPath)
+		fmt.Fprintf(&b, "      path: %q\n", target.Path)
 
 		if headers, ok := ing.NginxAnnotations["auth-response-headers"]; ok {
 			b.WriteString("      headersToBackend:\n")
@@ -584,6 +604,35 @@ spec:
 	return files
 }
 
+func generateExtAuthBackend(ing scanner.IngressInfo, backendName string, target extAuthTarget) generator.GeneratedFile {
+	var b strings.Builder
+	fmt.Fprintf(&b, `apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  endpoints:
+`, backendName, ing.Namespace)
+	if target.IsIP {
+		fmt.Fprintf(&b, `    - ip:
+        address: %s
+        port: %d
+`, target.Host, target.Port)
+	} else {
+		fmt.Fprintf(&b, `    - fqdn:
+        hostname: %s
+        port: %d
+`, target.Host, target.Port)
+	}
+	return generator.GeneratedFile{
+		RelPath:     fmt.Sprintf("05-policies/%s-%s-ext-auth-backend.yaml", ing.Namespace, ing.Name),
+		Content:     b.String(),
+		Description: fmt.Sprintf("External auth Backend for %s/%s", ing.Namespace, ing.Name),
+		Category:    "policy",
+	}
+}
+
 func normalizeTimeouts(raw string) (reqSeconds int, connectSeconds int) {
 	cleaned := strings.TrimSpace(raw)
 	cleaned = strings.TrimSuffix(cleaned, "s")
@@ -598,47 +647,75 @@ func normalizeTimeouts(raw string) (reqSeconds int, connectSeconds int) {
 	return req, connect
 }
 
-func parseExtAuthURL(rawURL, defaultNS string) (svcName, svcNS string, port int, path, externalNote string) {
-	port = 80
-	path = "/"
-	svcName = "auth-service"
-	svcNS = defaultNS
+type extAuthTarget struct {
+	ServiceName string
+	Namespace   string
+	Host        string
+	IsExternal  bool
+	IsIP        bool
+	IsHTTPS     bool
+	Port        int
+	Path        string
+	Note        string
+}
+
+var commonPublicTLDs = map[string]bool{
+	"com": true, "io": true, "org": true, "net": true, "dev": true,
+	"app": true, "co": true, "uk": true, "de": true, "info": true,
+	"xyz": true, "ai": true, "me": true, "cloud": true,
+}
+
+func parseExtAuthURL(rawURL, defaultNS string) extAuthTarget {
+	target := extAuthTarget{
+		ServiceName: "auth-service",
+		Namespace:   defaultNS,
+		Port:        80,
+		Path:        "/",
+	}
 
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" {
-		return svcName, svcNS, port, path, fmt.Sprintf("# TODO: verify extAuth backendRef for auth-url %q", rawURL)
+		target.Note = fmt.Sprintf("# TODO: verify extAuth backendRef for auth-url %q", rawURL)
+		return target
 	}
 
 	if u.Scheme == "https" {
-		port = 443
+		target.Port = 443
+		target.IsHTTPS = true
 	}
 	if pStr := u.Port(); pStr != "" {
 		if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 {
-			port = p
+			target.Port = p
 		}
 	}
 
-	reqURI := u.RequestURI()
-	if reqURI != "" {
-		path = reqURI
+	if reqURI := u.RequestURI(); reqURI != "" {
+		target.Path = reqURI
 	}
 
 	host := u.Hostname()
-	parts := strings.Split(host, ".")
-	if strings.HasSuffix(host, ".svc.cluster.local") || (len(parts) >= 3 && parts[2] == "svc") {
-		svcName = parts[0]
-		svcNS = parts[1]
-	} else if len(parts) == 2 && !strings.Contains(parts[1], "com") && !strings.Contains(parts[1], "io") && !strings.Contains(parts[1], "org") && !strings.Contains(parts[1], "net") {
-		svcName = parts[0]
-		svcNS = parts[1]
-	} else if len(parts) == 1 && host != "" {
-		svcName = host
-	} else {
-		svcName = parts[0]
-		externalNote = fmt.Sprintf("# TODO: auth-url targets external host %q; point backendRef at an internal Service or ExternalName", host)
+	if net.ParseIP(host) != nil {
+		target.Host = host
+		target.IsExternal = true
+		target.IsIP = true
+		return target
 	}
 
-	return svcName, svcNS, port, path, externalNote
+	parts := strings.Split(host, ".")
+	if strings.HasSuffix(host, ".svc.cluster.local") || (len(parts) >= 3 && parts[2] == "svc") {
+		target.ServiceName = parts[0]
+		target.Namespace = parts[1]
+	} else if len(parts) == 2 && !commonPublicTLDs[parts[1]] {
+		target.ServiceName = parts[0]
+		target.Namespace = parts[1]
+	} else if len(parts) == 1 && host != "" {
+		target.ServiceName = host
+	} else {
+		target.Host = host
+		target.IsExternal = true
+	}
+
+	return target
 }
 
 func generateVerifyScript(scan *scanner.ScanResult) generator.GeneratedFile {
