@@ -114,7 +114,8 @@ podDisruptionBudget:
 # Service — gets its own LoadBalancer IP
 service:
   enabled: true
-  type: LoadBalancer
+  spec:
+    type: LoadBalancer
 
 # Entrypoints
 ports:
@@ -128,14 +129,14 @@ ports:
     expose:
       default: true
     exposedPort: 443
-    tls:
-      enabled: true
+    http:
+      tls:
+        enabled: true
 
-logs:
-  general:
-    level: INFO
-  access:
-    enabled: true
+log:
+  level: INFO
+accessLog:
+  enabled: true
 `,
 		Description: "Traefik Helm values file",
 		Category:    "install",

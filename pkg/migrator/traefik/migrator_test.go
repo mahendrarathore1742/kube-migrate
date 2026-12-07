@@ -203,3 +203,76 @@ func TestMigrate_CORSListSplitDisabledCORSForceSSLAndPreservedAnnotations(t *tes
 		t.Errorf("expected redirect middleware reference on updated Ingress:\n%s", webIng)
 	}
 }
+
+func TestMigrate_TraefikHelmValuesSchema(t *testing.T) {
+	m := NewMigrator()
+	files, err := m.Migrate(&scanner.ScanResult{}, &analyzer.AnalysisReport{Target: "traefik"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var valuesYAML string
+	for _, f := range files {
+		if f.RelPath == "01-install-traefik/values.yaml" {
+			valuesYAML = f.Content
+			break
+		}
+	}
+	if valuesYAML == "" {
+		t.Fatal("missing 01-install-traefik/values.yaml")
+	}
+
+	var parsed struct {
+		Service struct {
+			Enabled bool   `json:"enabled"`
+			Type    string `json:"type"`
+			Spec    struct {
+				Type string `json:"type"`
+			} `json:"spec"`
+		} `json:"service"`
+		Ports struct {
+			Websecure struct {
+				TLS *struct {
+					Enabled bool `json:"enabled"`
+				} `json:"tls"`
+				HTTP struct {
+					TLS struct {
+						Enabled bool `json:"enabled"`
+					} `json:"tls"`
+				} `json:"http"`
+			} `json:"websecure"`
+		} `json:"ports"`
+		Logs interface{} `json:"logs"`
+		Log  struct {
+			Level string `json:"level"`
+		} `json:"log"`
+		AccessLog struct {
+			Enabled bool `json:"enabled"`
+		} `json:"accessLog"`
+	}
+	if err := yaml.Unmarshal([]byte(valuesYAML), &parsed); err != nil {
+		t.Fatalf("invalid values.yaml: %v\n%s", err, valuesYAML)
+	}
+
+	if parsed.Service.Type != "" {
+		t.Errorf("deprecated service.type should not be set, got %q", parsed.Service.Type)
+	}
+	if parsed.Service.Spec.Type != "LoadBalancer" {
+		t.Errorf("expected service.spec.type=LoadBalancer, got %q", parsed.Service.Spec.Type)
+	}
+	if parsed.Ports.Websecure.TLS != nil {
+		t.Errorf("deprecated ports.websecure.tls should not be set")
+	}
+	if !parsed.Ports.Websecure.HTTP.TLS.Enabled {
+		t.Errorf("expected ports.websecure.http.tls.enabled=true")
+	}
+	if parsed.Logs != nil {
+		t.Errorf("deprecated top-level logs key should not be set")
+	}
+	if parsed.Log.Level != "INFO" {
+		t.Errorf("expected log.level=INFO, got %q", parsed.Log.Level)
+	}
+	if !parsed.AccessLog.Enabled {
+		t.Errorf("expected accessLog.enabled=true")
+	}
+}
