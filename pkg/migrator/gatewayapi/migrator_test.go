@@ -427,3 +427,32 @@ func TestMigrate_URLRewriteMultiRuleAndRegex(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrate_InstallScriptsAvoidCRDConflict(t *testing.T) {
+	m := NewMigrator()
+	files, err := m.Migrate(&scanner.ScanResult{}, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var crdScript, helmScript string
+	for _, f := range files {
+		switch f.RelPath {
+		case "01-install-gateway-api-crds/install.sh":
+			crdScript = f.Content
+		case "02-install-envoy-gateway/helm-install.sh":
+			helmScript = f.Content
+		}
+	}
+
+	if !strings.Contains(crdScript, "kubectl apply --server-side --force-conflicts") {
+		t.Errorf("CRD install script should use server-side apply:\n%s", crdScript)
+	}
+	if !strings.Contains(helmScript, "helm pull oci://docker.io/envoyproxy/gateway-helm") ||
+		!strings.Contains(helmScript, "kubectl apply --server-side --force-conflicts -R -f") {
+		t.Errorf("Envoy Gateway install script should apply CRDs recursively via server-side apply:\n%s", helmScript)
+	}
+	if !strings.Contains(helmScript, "helm upgrade --install") || !strings.Contains(helmScript, "--skip-crds") {
+		t.Errorf("Envoy Gateway install script should use helm upgrade --install with --skip-crds:\n%s", helmScript)
+	}
+}
