@@ -83,7 +83,7 @@ echo "=== Installing Gateway API CRDs ==="
 echo "This is safe — it only registers API types, no traffic changes"
 echo ""
 
-kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/%s/standard-install.yaml
+kubectl apply --server-side --force-conflicts -f https://github.com/kubernetes-sigs/gateway-api/releases/download/%s/standard-install.yaml
 
 echo ""
 echo "✅ Gateway API CRDs installed"
@@ -104,11 +104,19 @@ echo "=== Installing Envoy Gateway ==="
 echo "This installs alongside NGINX — production traffic is unaffected"
 echo ""
 
-helm install eg oci://docker.io/envoyproxy/gateway-helm \
-  --version %s \
+TMP_CHART_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_CHART_DIR"' EXIT
+
+helm pull oci://docker.io/envoyproxy/gateway-helm --version %s --untar -d "$TMP_CHART_DIR"
+
+# Apply CRDs via server-side apply so pre-installed Gateway API CRDs do not conflict
+kubectl apply --server-side --force-conflicts -R -f "$TMP_CHART_DIR/gateway-helm/crds"
+
+helm upgrade --install eg "$TMP_CHART_DIR/gateway-helm" \
   -n envoy-gateway-system \
   --create-namespace \
   -f "$(dirname "$0")/values.yaml" \
+  --skip-crds \
   --wait
 
 echo ""
