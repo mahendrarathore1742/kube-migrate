@@ -31,14 +31,30 @@ var builtinIgnorePrefixes = []string{
 	"field.cattle.io/",
 }
 
-// loadConfig reads .kube-migrate.yaml from the current directory.
-func loadConfig() Config {
+// LoadConfig reads and validates .kube-migrate.yaml from the current directory.
+// Missing file returns zero Config and nil error.
+func LoadConfig() (Config, error) {
 	data, err := os.ReadFile(configFileName)
 	if err != nil {
-		return Config{}
+		if os.IsNotExist(err) {
+			return Config{}, nil
+		}
+		return Config{}, fmt.Errorf("reading %s: %w", configFileName, err)
 	}
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("parsing %s: %w", configFileName, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// loadConfig reads .kube-migrate.yaml from the current directory.
+func loadConfig() Config {
+	cfg, err := LoadConfig()
+	if err != nil {
 		return Config{}
 	}
 	return cfg

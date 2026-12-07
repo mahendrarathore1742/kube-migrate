@@ -43,13 +43,15 @@ All generated files are valid YAML you can review before applying.`,
 }
 
 func init() {
-	migrateCmd.Flags().StringVar(&migrateTarget, "target", "", "Target controller: traefik|gateway-api (required)")
-	_ = migrateCmd.MarkFlagRequired("target")
+	migrateCmd.Flags().StringVar(&migrateTarget, "target", "", "Target controller: traefik|gateway-api (or set in .kube-migrate.yaml)")
 	migrateCmd.Flags().StringVar(&migrateOutputDir, "output-dir", "./migration", "Output directory for generated files")
 	rootCmd.AddCommand(migrateCmd)
 }
 
 func runMigrate(_ *cobra.Command) error {
+	if migrateTarget == "" {
+		return fmt.Errorf(`required flag(s) "target" not set (pass --target or set target in .kube-migrate.yaml)`)
+	}
 	if migrateTarget != "traefik" && migrateTarget != "gateway-api" {
 		return fmt.Errorf("invalid target %q: must be 'traefik' or 'gateway-api'", migrateTarget)
 	}

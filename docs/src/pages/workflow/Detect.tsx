@@ -36,10 +36,10 @@ kube-migrate scan --context staging-cluster`}</Code>
       <P>Response contains:</P>
       <Code>{`{
   "controller": {
-    "type": "ingress-nginx",
+    "type": "nginx",
     "version": "v1.11.1",
     "namespace": "ingress-nginx",
-    "podName": "ingress-nginx-controller-xxx"
+    "podName": "ingress-nginx-controller"
   },
   "ingresses": [
     {
@@ -47,10 +47,10 @@ kube-migrate scan --context staging-cluster`}</Code>
       "name": "my-app",
       "ingressClassName": "nginx",
       "hosts": ["app.example.com"],
-      "complexity": "moderate",
+      "complexity": "complex",
       "nginxAnnotations": {
-        "nginx.ingress.kubernetes.io/ssl-redirect": "true",
-        "nginx.ingress.kubernetes.io/proxy-body-size": "10m"
+        "ssl-redirect": "true",
+        "proxy-body-size": "10m"
       }
     }
   ]
@@ -60,9 +60,9 @@ kube-migrate scan --context staging-cluster`}</Code>
       <Table
         headers={['Level', 'Criteria', 'Example']}
         rows={[
-          ['Simple', '0–2 NGINX annotations', 'Basic host + path routing with TLS'],
-          ['Moderate', '3–5 NGINX annotations', 'Rate limiting + custom headers + SSL redirect'],
-          ['Complex', '6+ NGINX annotations', 'Auth, CORS, proxy settings, custom snippets'],
+          ['Simple', 'Basic routing or SSL redirect annotations only', 'Host + path routing, TLS, ssl-redirect'],
+          ['Moderate', 'Auth, rate limits, rewrites, timeouts, affinity, IP rules, or canary', 'auth-url, limit-rps, rewrite-target'],
+          ['Complex', 'Snippets, WAF, or request body size limits', 'configuration-snippet, lua-resty-waf, proxy-body-size'],
         ]}
       />
 

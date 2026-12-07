@@ -27,7 +27,14 @@ export default function CLI() {
 # Examples
 kube-migrate scan
 kube-migrate scan --namespace production
+kube-migrate scan --output json
 kube-migrate scan --context staging`}</Code>
+      <Table
+        headers={['Flag', 'Default', 'Description']}
+        rows={[
+          ['-o, --output', 'table', 'Output format: "table" or "json"'],
+        ]}
+      />
 
       <H2 id="analyze">kube-migrate analyze</H2>
       <P>Analyze annotation compatibility for the chosen migration target.</P>
@@ -35,11 +42,12 @@ kube-migrate scan --context staging`}</Code>
 
 # Examples
 kube-migrate analyze --target gateway-api
-kube-migrate analyze --target traefik --namespace default`}</Code>
+kube-migrate analyze --target traefik --namespace default -o json`}</Code>
       <Table
         headers={['Flag', 'Required', 'Description']}
         rows={[
           ['--target', 'Yes', 'Migration target: "traefik" or "gateway-api"'],
+          ['-o, --output', 'No', 'Output format: "table" or "json" (default: table)'],
         ]}
       />
 
@@ -48,13 +56,13 @@ kube-migrate analyze --target traefik --namespace default`}</Code>
       <Code>{`kube-migrate migrate --target <traefik|gateway-api> [flags]
 
 # Examples
-kube-migrate migrate --target gateway-api -o output/
-kube-migrate migrate --target traefik -o traefik-migration/`}</Code>
+kube-migrate migrate --target gateway-api --output-dir output/
+kube-migrate migrate --target traefik --output-dir traefik-migration/`}</Code>
       <Table
         headers={['Flag', 'Required', 'Description']}
         rows={[
           ['--target', 'Yes', 'Migration target: "traefik" or "gateway-api"'],
-          ['-o, --output', 'No', 'Output directory (default: stdout)'],
+          ['--output-dir', 'No', 'Output directory for generated files (default: ./migration)'],
         ]}
       />
 
@@ -77,6 +85,9 @@ kube-migrate ui --port 3000`}</Code>
         headers={['Variable', 'Description']}
         rows={[
           ['KUBE_MIGRATE_CORS=1', 'Enable CORS headers (for development with separate frontend)'],
+          ['KUBE_MIGRATE_TOKEN', 'Require Authorization: Bearer <token> header for /api/* endpoints'],
+          ['KUBE_MIGRATE_GATEWAY_API_VERSION', 'Override Gateway API CRD version in install script (default: v1.2.0)'],
+          ['KUBE_MIGRATE_ENVOY_GATEWAY_VERSION', 'Override Envoy Gateway Helm chart version (default: v1.3.0)'],
         ]}
       />
     </div>

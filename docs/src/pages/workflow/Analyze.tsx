@@ -12,7 +12,7 @@ export default function Analyze() {
       <H2 id="what-it-does">What it Does</H2>
       <ul className="list-disc list-inside text-slate-400 text-sm space-y-2 mb-4 ml-2">
         <li>Evaluates each NGINX annotation against a mapping table of 50+ entries</li>
-        <li>Classifies each annotation as: <strong className="text-emerald-400">direct</strong> (1:1 mapping), <strong className="text-amber-400">workaround</strong> (achievable differently), or <strong className="text-red-400">unsupported</strong></li>
+        <li>Classifies each annotation as: <strong className="text-emerald-400">supported</strong> (direct equivalent), <strong className="text-amber-400">partial</strong> (workaround / behavioral differences), or <strong className="text-red-400">unsupported</strong></li>
         <li>Provides actionable migration notes with code examples</li>
         <li>Generates per-ingress reports and an overall summary</li>
         <li>Includes links to official documentation</li>
@@ -37,18 +37,19 @@ kube-migrate analyze --target gateway-api --namespace production`}</Code>
       <H2 id="report-structure">Report Structure</H2>
       <P>Each Ingress gets an individual report:</P>
       <Code>{`{
+  "target": "gateway-api",
   "ingressReports": [
     {
       "namespace": "default",
       "name": "my-app",
+      "overallStatus": "ready",
       "mappings": [
         {
-          "originalKey": "nginx.ingress.kubernetes.io/ssl-redirect",
+          "originalKey": "ssl-redirect",
           "originalValue": "true",
-          "targetKey": "HTTPRoute redirect filter",
-          "targetValue": "RequestRedirect with scheme=https",
-          "status": "workaround",
-          "note": "Use HTTPRoute RequestRedirect filter to redirect HTTP to HTTPS"
+          "status": "supported",
+          "targetResource": "HTTPRoute (RequestRedirect)",
+          "note": "Separate HTTPRoute with RequestRedirect filter for HTTP→HTTPS"
         }
       ]
     }
@@ -65,8 +66,8 @@ kube-migrate analyze --target gateway-api --namespace production`}</Code>
       <Table
         headers={['Status', 'Meaning', 'Action Required']}
         rows={[
-          ['direct', 'Annotation has a 1:1 equivalent in the target', 'None — auto-migrated'],
-          ['workaround', 'Achievable via a different mechanism in the target', 'Review the generated workaround code'],
+          ['supported', 'Full equivalent exists in the target', 'None — auto-migrated'],
+          ['partial', 'Achievable via a different mechanism or with caveats', 'Review the migration notes and generated resources'],
           ['unsupported', 'No equivalent exists in the target controller', 'Manual review required — may need architecture change'],
         ]}
       />

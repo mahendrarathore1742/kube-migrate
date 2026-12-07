@@ -109,7 +109,7 @@ make build
 # Or use the CLI directly
 ./kube-migrate scan
 ./kube-migrate analyze --target gateway-api
-./kube-migrate migrate --target gateway-api -o output/`}</code>
+./kube-migrate migrate --target gateway-api --output-dir output/`}</code>
         </pre>
       </div>
     </div>
