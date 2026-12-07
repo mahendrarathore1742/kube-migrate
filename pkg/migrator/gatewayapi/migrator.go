@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -374,6 +375,7 @@ spec:
 		}
 	}
 
+	rewriteTarget, hasRewrite := ing.NginxAnnotations["rewrite-target"]
 	b.WriteString("  rules:\n")
 	for _, rule := range ing.Rules {
 		for _, path := range rule.Paths {
@@ -386,6 +388,11 @@ spec:
 				matchType = "RegularExpression"
 			}
 
+			matchValue := path.Path
+			filterYAML := ""
+			if hasRewrite {
+				matchType, matchValue, filterYAML = resolveURLRewrite(matchType, matchValue, rewriteTarget)
+			}
 			portVal := path.ServicePort
 			portComment := ""
 			if portVal <= 0 {
@@ -402,19 +409,11 @@ spec:
       backendRefs:
         - name: %s
           port: %d%s
-`, matchType, path.Path, path.ServiceName, portVal, portComment)
+`, matchType, matchValue, path.ServiceName, portVal, portComment)
+			if filterYAML != "" {
+				b.WriteString(filterYAML)
+			}
 		}
-	}
-
-	// Add rewrite filter if rewrite-target is set
-	if target, ok := ing.NginxAnnotations["rewrite-target"]; ok {
-		fmt.Fprintf(&b, `      filters:
-        - type: URLRewrite
-          urlRewrite:
-            path:
-              type: ReplacePrefixMatch
-              replacePrefixMatch: %s
-`, target)
 	}
 
 	files = append(files, generator.GeneratedFile{
@@ -425,6 +424,57 @@ spec:
 	})
 
 	return files
+}
+
+var regexPrefixPattern = regexp.MustCompile(`^\^?(/[A-Za-z0-9._-]+)(?:\(/\|\$\)\(\.\*\)|/\(\.\*\))$`)
+var captureSuffixPattern = regexp.MustCompile(`^(.*)/\$[0-9]+$`)
+
+func resolveURLRewrite(matchType, matchValue, rewriteTarget string) (string, string, string) {
+	if !strings.Contains(rewriteTarget, "$") {
+		switch matchType {
+		case "PathPrefix":
+			return matchType, matchValue, fmt.Sprintf(`      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: %s
+`, rewriteTarget)
+		case "Exact":
+			return matchType, matchValue, fmt.Sprintf(`      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: %s
+`, rewriteTarget)
+		default:
+			return matchType, matchValue, fmt.Sprintf("      # TODO: Gateway API URLRewrite ReplacePrefixMatch requires PathPrefix; configure rewrite for %q\n", rewriteTarget)
+		}
+	}
+
+	// Capture-group rewrite-target (e.g. "/$2"): convert standard NGINX prefix strip regex
+	// such as "/api(/|$)(.*)" or "/api/(.*)" into a valid PathPrefix + ReplacePrefixMatch rule.
+	if matchType == "RegularExpression" {
+		if m := regexPrefixPattern.FindStringSubmatch(matchValue); len(m) == 2 {
+			prefix := m[1]
+			replacement := "/"
+			if cm := captureSuffixPattern.FindStringSubmatch(rewriteTarget); len(cm) == 2 && cm[1] != "" {
+				replacement = cm[1]
+			}
+			return "PathPrefix", prefix, fmt.Sprintf(`      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: %s
+`, replacement)
+		}
+		return matchType, matchValue, fmt.Sprintf("      # TODO: rewrite-target %q uses regex capture groups; configure URLRewrite or EnvoyPatchPolicy manually\n", rewriteTarget)
+	}
+
+	// Non-regex path on an Ingress that also uses a capture-group rewrite-target (e.g., "/" or "/ws"): do not attach /$2.
+	return matchType, matchValue, ""
 }
 
 func generatePolicies(ing scanner.IngressInfo) []generator.GeneratedFile {
