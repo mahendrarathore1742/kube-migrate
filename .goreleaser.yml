@@ -1,9 +1,12 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 version: 2
 
+project_name: kube-migrate
+
 before:
   hooks:
-    - go mod tidy
+    - go mod download
+    - go mod verify
 
 builds:
   - id: kube-migrate
@@ -46,8 +49,3 @@ changelog:
       - '^test:'
       - '^ci:'
       - Merge pull request
-
-release:
-  github:
-    owner: kube-migrate
-    name: kube-migrate
