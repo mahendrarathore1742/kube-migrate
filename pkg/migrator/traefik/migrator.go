@@ -27,20 +27,40 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	files = append(files, generateHelmInstall())
 	files = append(files, generateHelmValues())
 
-	// 2. Middlewares (one per ingress that needs them)
+	plans := buildCanaryPlans(scan.Ingresses)
+
+	// 2. Middlewares and ServersTransports
 	for _, ing := range scan.Ingresses {
-		if len(ing.NginxAnnotations) > 0 {
-			mw := generateMiddleware(ing)
-			if mw.Content != "" {
-				files = append(files, mw)
+		if len(ing.NginxAnnotations) == 0 {
+			continue
+		}
+		key := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
+		if plans.mergedWeighted[key] {
+			// Emit only ServersTransport if the weighted-merged canary needs custom timeouts.
+			if transportDoc := buildServersTransport(ing); transportDoc != "" {
+				files = append(files, generator.GeneratedFile{
+					RelPath:     fmt.Sprintf("02-middlewares/%s-%s.yaml", ing.Namespace, ing.Name),
+					Content:     transportDoc,
+					Description: fmt.Sprintf("Traefik ServersTransport CRD for merged canary %s/%s", ing.Namespace, ing.Name),
+					Category:    "middleware",
+				})
 			}
+			continue
+		}
+		mw := generateMiddleware(ing)
+		if mw.Content != "" {
+			files = append(files, mw)
 		}
 	}
 
-	// 3. Updated ingresses (or Traefik IngressRoutes for regex paths)
+	// 3. Updated ingresses (or Traefik IngressRoutes when CRD routing/service features are needed)
 	for _, ing := range scan.Ingresses {
-		if usesRegexRouting(ing) {
-			files = append(files, generateIngressRoute(ing))
+		key := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
+		if plans.mergedWeighted[key] {
+			continue
+		}
+		if usesIngressRoute(ing, plans) {
+			files = append(files, generateIngressRoute(ing, plans))
 		} else {
 			files = append(files, generateUpdatedIngress(ing))
 		}
@@ -148,136 +168,6 @@ accessLog:
 	}
 }
 
-func generateMiddleware(ing scanner.IngressInfo) generator.GeneratedFile {
-	var middlewares []string
-
-	// Rate limiting
-	if rps, ok := ing.NginxAnnotations["limit-rps"]; ok {
-		middlewares = append(middlewares, fmt.Sprintf(`---
-apiVersion: traefik.io/v1alpha1
-kind: Middleware
-metadata:
-  name: %s-rate-limit
-  namespace: %s
-spec:
-  rateLimit:
-    average: %s
-    burst: %s`, ing.Name, ing.Namespace, rps, rps))
-	}
-
-	// IP allowlist
-	if ips, ok := ing.NginxAnnotations["whitelist-source-range"]; ok {
-		cidrs := strings.Split(ips, ",")
-		cidrList := ""
-		for _, c := range cidrs {
-			cidrList += fmt.Sprintf("\n      - \"%s\"", strings.TrimSpace(c))
-		}
-		middlewares = append(middlewares, fmt.Sprintf(`---
-apiVersion: traefik.io/v1alpha1
-kind: Middleware
-metadata:
-  name: %s-ip-allowlist
-  namespace: %s
-spec:
-  ipAllowList:
-    sourceRange:%s`, ing.Name, ing.Namespace, cidrList))
-	}
-
-	// Forward auth
-	if authURL, ok := ing.NginxAnnotations["auth-url"]; ok {
-		mw := fmt.Sprintf(`---
-apiVersion: traefik.io/v1alpha1
-kind: Middleware
-metadata:
-  name: %s-forward-auth
-  namespace: %s
-spec:
-  forwardAuth:
-    address: "%s"`, ing.Name, ing.Namespace, authURL)
-
-		if headers, ok := ing.NginxAnnotations["auth-response-headers"]; ok {
-			mw += "\n    authResponseHeaders:"
-			for _, h := range strings.Split(headers, ",") {
-				mw += fmt.Sprintf("\n      - \"%s\"", strings.TrimSpace(h))
-			}
-		}
-		middlewares = append(middlewares, mw)
-	}
-
-	// CORS
-	if ing.NginxAnnotations["enable-cors"] == "true" {
-		methods := []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
-		if raw, ok := ing.NginxAnnotations["cors-allow-methods"]; ok && strings.TrimSpace(raw) != "" {
-			methods = splitTrimCSV(raw)
-		}
-		origins := []string{"*"}
-		if raw, ok := ing.NginxAnnotations["cors-allow-origin"]; ok && strings.TrimSpace(raw) != "" {
-			origins = splitTrimCSV(raw)
-		}
-		maxAge := "86400"
-		if raw, ok := ing.NginxAnnotations["cors-max-age"]; ok && strings.TrimSpace(raw) != "" {
-			maxAge = strings.TrimSpace(raw)
-		}
-
-		var cors strings.Builder
-		fmt.Fprintf(&cors, `---
-apiVersion: traefik.io/v1alpha1
-kind: Middleware
-metadata:
-  name: %s-cors
-  namespace: %s
-spec:
-  headers:
-    accessControlAllowMethods:`, ing.Name, ing.Namespace)
-		for _, m := range methods {
-			fmt.Fprintf(&cors, "\n      - %q", m)
-		}
-		cors.WriteString("\n    accessControlAllowOriginList:")
-		for _, o := range origins {
-			fmt.Fprintf(&cors, "\n      - %q", o)
-		}
-		if raw, ok := ing.NginxAnnotations["cors-allow-headers"]; ok && strings.TrimSpace(raw) != "" {
-			cors.WriteString("\n    accessControlAllowHeaders:")
-			for _, h := range splitTrimCSV(raw) {
-				fmt.Fprintf(&cors, "\n      - %q", h)
-			}
-		}
-		if raw, ok := ing.NginxAnnotations["cors-expose-headers"]; ok && strings.TrimSpace(raw) != "" {
-			cors.WriteString("\n    accessControlExposeHeaders:")
-			for _, h := range splitTrimCSV(raw) {
-				fmt.Fprintf(&cors, "\n      - %q", h)
-			}
-		}
-		fmt.Fprintf(&cors, "\n    accessControlMaxAge: %s", maxAge)
-		middlewares = append(middlewares, cors.String())
-	}
-
-	// SSL redirect (ssl-redirect or force-ssl-redirect)
-	if ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true" {
-		middlewares = append(middlewares, fmt.Sprintf(`---
-apiVersion: traefik.io/v1alpha1
-kind: Middleware
-metadata:
-  name: %s-redirect-https
-  namespace: %s
-spec:
-  redirectScheme:
-    scheme: https
-    permanent: true`, ing.Name, ing.Namespace))
-	}
-
-	if len(middlewares) == 0 {
-		return generator.GeneratedFile{}
-	}
-
-	return generator.GeneratedFile{
-		RelPath:     fmt.Sprintf("02-middlewares/%s-%s.yaml", ing.Namespace, ing.Name),
-		Content:     strings.Join(middlewares, "\n"),
-		Description: fmt.Sprintf("Traefik Middleware CRDs for %s/%s", ing.Namespace, ing.Name),
-		Category:    "middleware",
-	}
-}
-
 func splitTrimCSV(raw string) []string {
 	var out []string
 	for _, part := range strings.Split(raw, ",") {
@@ -301,24 +191,113 @@ func preservedAnnotations(ing scanner.IngressInfo) []string {
 	return extraKeys
 }
 
-func middlewareBaseNames(ing scanner.IngressInfo, includeRedirect bool) []string {
-	var names []string
-	if _, ok := ing.NginxAnnotations["limit-rps"]; ok {
-		names = append(names, ing.Name+"-rate-limit")
+type ingressKey struct {
+	Namespace string
+	Name      string
+}
+
+type routeMatchKey struct {
+	Host string
+	Path string
+}
+
+type canaryAttachment struct {
+	Ingress scanner.IngressInfo
+	Path    scanner.PathInfo
+	Weight  int
+}
+
+type canaryPlan struct {
+	mergedWeighted map[ingressKey]bool
+	primaryTargets map[ingressKey]map[routeMatchKey][]canaryAttachment
+	primaryNotes   map[ingressKey][]string
+}
+
+func buildCanaryPlans(ingresses []scanner.IngressInfo) canaryPlan {
+	plan := canaryPlan{
+		mergedWeighted: make(map[ingressKey]bool),
+		primaryTargets: make(map[ingressKey]map[routeMatchKey][]canaryAttachment),
+		primaryNotes:   make(map[ingressKey][]string),
 	}
-	if _, ok := ing.NginxAnnotations["whitelist-source-range"]; ok {
-		names = append(names, ing.Name+"-ip-allowlist")
+
+	for _, canaryIng := range ingresses {
+		if canaryIng.NginxAnnotations["canary"] != "true" {
+			continue
+		}
+
+		hasHeader := strings.TrimSpace(canaryIng.NginxAnnotations["canary-by-header"]) != ""
+		hasCookie := strings.TrimSpace(canaryIng.NginxAnnotations["canary-by-cookie"]) != ""
+		hasHeaderOrCookie := hasHeader || hasCookie
+
+		weight, validWeight := parseNonNegativeInt(canaryIng.NginxAnnotations["canary-weight"])
+		if validWeight && weight > 100 {
+			weight = 100
+		}
+
+		// Pair weighted canaries (either weight-only or header/cookie + positive weight) onto matching primary routes.
+		if !hasHeaderOrCookie || (validWeight && weight > 0) {
+			if !validWeight {
+				weight = 0
+			}
+			cKey := ingressKey{Namespace: canaryIng.Namespace, Name: canaryIng.Name}
+			if primaryKey, attached := attachCanaryToPrimary(canaryIng, weight, ingresses, plan.primaryTargets); attached {
+				if !hasHeaderOrCookie {
+					plan.mergedWeighted[cKey] = true
+				}
+				plan.primaryNotes[primaryKey] = append(plan.primaryNotes[primaryKey],
+					fmt.Sprintf("Merged weighted canary %s/%s (%d%% weight) into matching IngressRoute service(s)", canaryIng.Namespace, canaryIng.Name, weight))
+			}
+		}
 	}
-	if _, ok := ing.NginxAnnotations["auth-url"]; ok {
-		names = append(names, ing.Name+"-forward-auth")
+
+	return plan
+}
+
+func attachCanaryToPrimary(
+	canaryIng scanner.IngressInfo,
+	weight int,
+	ingresses []scanner.IngressInfo,
+	targets map[ingressKey]map[routeMatchKey][]canaryAttachment,
+) (ingressKey, bool) {
+	canaryPaths := make(map[routeMatchKey]scanner.PathInfo)
+	for _, r := range canaryIng.Rules {
+		for _, p := range r.Paths {
+			canaryPaths[routeMatchKey{Host: r.Host, Path: normalizeIngressPath(p.Path)}] = p
+		}
 	}
-	if ing.NginxAnnotations["enable-cors"] == "true" {
-		names = append(names, ing.Name+"-cors")
+	if len(canaryPaths) == 0 {
+		return ingressKey{}, false
 	}
-	if includeRedirect && (ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true") {
-		names = append(names, ing.Name+"-redirect-https")
+
+	for _, candidate := range ingresses {
+		if candidate.Namespace != canaryIng.Namespace || candidate.NginxAnnotations["canary"] == "true" {
+			continue
+		}
+		pKey := ingressKey{Namespace: candidate.Namespace, Name: candidate.Name}
+		matched := false
+		for _, r := range candidate.Rules {
+			for _, p := range r.Paths {
+				mk := routeMatchKey{Host: r.Host, Path: normalizeIngressPath(p.Path)}
+				cPath, ok := canaryPaths[mk]
+				if !ok {
+					continue
+				}
+				if targets[pKey] == nil {
+					targets[pKey] = make(map[routeMatchKey][]canaryAttachment)
+				}
+				targets[pKey][mk] = append(targets[pKey][mk], canaryAttachment{
+					Ingress: canaryIng,
+					Path:    cPath,
+					Weight:  weight,
+				})
+				matched = true
+			}
+		}
+		if matched {
+			return pKey, true
+		}
 	}
-	return names
+	return ingressKey{}, false
 }
 
 func isRegexPath(path string) bool {
@@ -339,6 +318,69 @@ func usesRegexRouting(ing scanner.IngressInfo) bool {
 	return false
 }
 
+func backendScheme(ing scanner.IngressInfo) (string, string) {
+	proto := strings.ToUpper(strings.TrimSpace(ing.NginxAnnotations["backend-protocol"]))
+	switch proto {
+	case "", "HTTP":
+		return "", ""
+	case "GRPC":
+		return "h2c", ""
+	case "HTTPS", "GRPCS":
+		return "https", ""
+	default:
+		return "", proto
+	}
+}
+
+func hasStickyAffinity(ing scanner.IngressInfo) bool {
+	return strings.EqualFold(strings.TrimSpace(ing.NginxAnnotations["affinity"]), "cookie")
+}
+
+func usesIngressRoute(ing scanner.IngressInfo, plan canaryPlan) bool {
+	if usesRegexRouting(ing) || resolveRewritePlan(ing).PerPath || hasServersTransport(ing) || hasStickyAffinity(ing) {
+		return true
+	}
+	if scheme, _ := backendScheme(ing); scheme != "" {
+		return true
+	}
+	if ing.NginxAnnotations["canary"] == "true" {
+		return true
+	}
+	key := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
+	return len(plan.primaryTargets[key]) > 0
+}
+
+func formatMatcherArg(val string) string {
+	if !strings.Contains(val, "`") {
+		return fmt.Sprintf("`%s`", val)
+	}
+	return fmt.Sprintf("%q", val)
+}
+
+func canaryMatchClauses(ing scanner.IngressInfo) ([]string, bool) {
+	if ing.NginxAnnotations["canary"] != "true" {
+		return nil, false
+	}
+
+	var clauses []string
+	if hdr := strings.TrimSpace(ing.NginxAnnotations["canary-by-header"]); hdr != "" {
+		if pat := strings.TrimSpace(ing.NginxAnnotations["canary-by-header-pattern"]); pat != "" {
+			clauses = append(clauses, fmt.Sprintf("HeaderRegexp(%s, %s)", formatMatcherArg(hdr), formatMatcherArg(pat)))
+		} else {
+			val := strings.TrimSpace(ing.NginxAnnotations["canary-by-header-value"])
+			if val == "" {
+				val = "always"
+			}
+			clauses = append(clauses, fmt.Sprintf("Header(%s, %s)", formatMatcherArg(hdr), formatMatcherArg(val)))
+		}
+	}
+	if cookie := strings.TrimSpace(ing.NginxAnnotations["canary-by-cookie"]); cookie != "" {
+		pattern := fmt.Sprintf(`(?:^|;\s*)%s=always(?:;|$)`, regexp.QuoteMeta(cookie))
+		clauses = append(clauses, fmt.Sprintf("HeaderRegexp(`Cookie`, %s)", formatMatcherArg(pattern)))
+	}
+	return clauses, len(clauses) > 0
+}
+
 func traefikMatchRule(host, path, pathType string) string {
 	var parts []string
 	if host != "" {
@@ -349,10 +391,7 @@ func traefikMatchRule(host, path, pathType string) string {
 		}
 	}
 
-	p := path
-	if p == "" {
-		p = "/"
-	}
+	p := normalizeIngressPath(path)
 	switch {
 	case isRegexPath(p):
 		expr := p
@@ -369,11 +408,90 @@ func traefikMatchRule(host, path, pathType string) string {
 	return strings.Join(parts, " && ")
 }
 
+type stickyCookieConfig struct {
+	Name     string
+	Path     string
+	MaxAge   *int
+	Secure   bool
+	SameSite string
+}
+
+type traefikServiceRef struct {
+	Name             string
+	Port             string
+	Weight           *int
+	Scheme           string
+	ServersTransport string
+	Sticky           *stickyCookieConfig
+}
+
 type ingressRouteEntry struct {
 	Host        string
 	Match       string
-	ServiceName string
-	Port        string
+	Priority    int
+	Middlewares []string
+	Services    []traefikServiceRef
+}
+
+func buildStickyCookieConfig(ing scanner.IngressInfo) *stickyCookieConfig {
+	if !hasStickyAffinity(ing) {
+		return nil
+	}
+	cfg := &stickyCookieConfig{
+		Name:   strings.TrimSpace(ing.NginxAnnotations["session-cookie-name"]),
+		Path:   strings.TrimSpace(ing.NginxAnnotations["session-cookie-path"]),
+		Secure: strings.EqualFold(strings.TrimSpace(ing.NginxAnnotations["session-cookie-secure"]), "true"),
+	}
+	if maxAge, ok := parseNonNegativeInt(ing.NginxAnnotations["session-cookie-max-age"]); ok {
+		cfg.MaxAge = &maxAge
+	}
+	sameSite := strings.ToLower(strings.TrimSpace(ing.NginxAnnotations["session-cookie-samesite"]))
+	switch sameSite {
+	case "lax", "strict", "none":
+		cfg.SameSite = sameSite
+	}
+	return cfg
+}
+
+func buildServiceRef(ing scanner.IngressInfo, p scanner.PathInfo, weight *int) traefikServiceRef {
+	scheme, _ := backendScheme(ing)
+	transport := ""
+	if hasServersTransport(ing) {
+		transport = ing.Name + "-transport"
+	}
+	return traefikServiceRef{
+		Name:             p.ServiceName,
+		Port:             formatTraefikPort(p),
+		Weight:           weight,
+		Scheme:           scheme,
+		ServersTransport: transport,
+		Sticky:           buildStickyCookieConfig(ing),
+	}
+}
+
+func routeMigrationNotes(ing scanner.IngressInfo, plan canaryPlan, standaloneWeightedCanary bool) []string {
+	var notes []string
+	if _, cmRef := parseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"]); cmRef != "" {
+		notes = append(notes, fmt.Sprintf("TODO: proxy-set-headers references ConfigMap %q — copy keys into customRequestHeaders on Middleware %s-headers", cmRef, ing.Name))
+	}
+	if deny, ok := ing.NginxAnnotations["denylist-source-range"]; ok && strings.TrimSpace(deny) != "" {
+		notes = append(notes, fmt.Sprintf("TODO: denylist-source-range %q has no native Traefik equivalent — configure an inverted IPAllowList or plugin", strings.TrimSpace(deny)))
+	}
+	if strings.EqualFold(strings.TrimSpace(ing.NginxAnnotations["affinity-mode"]), "balanced") {
+		notes = append(notes, "NOTE: affinity-mode=balanced is not supported by Traefik; sticky cookies provide persistent affinity")
+	}
+	if _, unsupportedProto := backendScheme(ing); unsupportedProto != "" {
+		notes = append(notes, fmt.Sprintf("TODO: backend-protocol %q is not supported natively in Traefik", unsupportedProto))
+	}
+	if hashBy, ok := ing.NginxAnnotations["upstream-hash-by"]; ok && strings.TrimSpace(hashBy) != "" {
+		notes = append(notes, fmt.Sprintf("TODO: upstream-hash-by %q consistent hashing has no native Traefik equivalent", strings.TrimSpace(hashBy)))
+	}
+	key := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
+	notes = append(notes, plan.primaryNotes[key]...)
+	if standaloneWeightedCanary {
+		notes = append(notes, "TODO: no matching primary Ingress found in scan; add primary Service weight alongside canary Service before applying")
+	}
+	return notes
 }
 
 func formatTraefikPort(p scanner.PathInfo) string {
@@ -400,8 +518,12 @@ func tlsSecretForHost(ing scanner.IngressInfo, host string) string {
 	return ing.TLS[0].SecretName
 }
 
-func writeIngressRouteDoc(b *strings.Builder, name, namespace string, annotations map[string]string, extraKeys []string, entryPoints []string, routes []ingressRouteEntry, mwNames []string, tlsEnabled bool, tlsSecret string) {
-	b.WriteString("---\napiVersion: traefik.io/v1alpha1\nkind: IngressRoute\nmetadata:\n")
+func writeIngressRouteDoc(b *strings.Builder, name, namespace string, annotations map[string]string, extraKeys []string, notes []string, entryPoints []string, routes []ingressRouteEntry, tlsEnabled bool, tlsSecret string) {
+	b.WriteString("---\n")
+	for _, note := range notes {
+		fmt.Fprintf(b, "# %s\n", note)
+	}
+	b.WriteString("apiVersion: traefik.io/v1alpha1\nkind: IngressRoute\nmetadata:\n")
 	fmt.Fprintf(b, "  name: %s\n  namespace: %s\n", name, namespace)
 	if len(extraKeys) > 0 {
 		b.WriteString("  annotations:\n")
@@ -419,14 +541,51 @@ func writeIngressRouteDoc(b *strings.Builder, name, namespace string, annotation
 		b.WriteString("  routes:\n")
 		for _, r := range routes {
 			fmt.Fprintf(b, "    - match: %q\n      kind: Rule\n", r.Match)
-			if len(mwNames) > 0 {
+			if r.Priority > 0 {
+				fmt.Fprintf(b, "      priority: %d\n", r.Priority)
+			}
+			if len(r.Middlewares) > 0 {
 				b.WriteString("      middlewares:\n")
-				for _, mw := range mwNames {
+				for _, mw := range r.Middlewares {
 					fmt.Fprintf(b, "        - name: %s\n          namespace: %s\n", mw, namespace)
 				}
 			}
 			b.WriteString("      services:\n")
-			fmt.Fprintf(b, "        - name: %s\n          port: %s\n", r.ServiceName, r.Port)
+			for _, s := range r.Services {
+				fmt.Fprintf(b, "        - name: %s\n          port: %s\n", s.Name, s.Port)
+				if s.Weight != nil {
+					fmt.Fprintf(b, "          weight: %d\n", *s.Weight)
+				}
+				if s.Scheme != "" {
+					fmt.Fprintf(b, "          scheme: %s\n", s.Scheme)
+				}
+				if s.ServersTransport != "" {
+					fmt.Fprintf(b, "          serversTransport: %s\n", s.ServersTransport)
+				}
+				if s.Sticky != nil {
+					b.WriteString("          sticky:\n            cookie:")
+					if s.Sticky.Name == "" && s.Sticky.Path == "" && s.Sticky.MaxAge == nil && !s.Sticky.Secure && s.Sticky.SameSite == "" {
+						b.WriteString(" {}\n")
+					} else {
+						b.WriteByte('\n')
+						if s.Sticky.Name != "" {
+							fmt.Fprintf(b, "              name: %q\n", s.Sticky.Name)
+						}
+						if s.Sticky.Path != "" {
+							fmt.Fprintf(b, "              path: %q\n", s.Sticky.Path)
+						}
+						if s.Sticky.MaxAge != nil {
+							fmt.Fprintf(b, "              maxAge: %d\n", *s.Sticky.MaxAge)
+						}
+						if s.Sticky.Secure {
+							b.WriteString("              secure: true\n")
+						}
+						if s.Sticky.SameSite != "" {
+							fmt.Fprintf(b, "              sameSite: %q\n", s.Sticky.SameSite)
+						}
+					}
+				}
+			}
 		}
 	}
 	if tlsEnabled {
@@ -438,34 +597,112 @@ func writeIngressRouteDoc(b *strings.Builder, name, namespace string, annotation
 	}
 }
 
-func generateIngressRoute(ing scanner.IngressInfo) generator.GeneratedFile {
-	var routes []ingressRouteEntry
+func generateIngressRoute(ing scanner.IngressInfo, plan canaryPlan) generator.GeneratedFile {
+	ingKey := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
+	rewrites := resolveRewritePlan(ing)
+	nonRedirectMWs := middlewareBaseNames(ing, false)
+	canaryClauses, isCanaryRule := canaryMatchClauses(ing)
+
+	standaloneWeightedCanary := false
+	var standaloneWeight *int
+	if ing.NginxAnnotations["canary"] == "true" && !isCanaryRule {
+		standaloneWeightedCanary = true
+		w, ok := parseNonNegativeInt(ing.NginxAnnotations["canary-weight"])
+		if !ok {
+			w = 0
+		}
+		if w > 100 {
+			w = 100
+		}
+		standaloneWeight = &w
+	}
+
+	var redirectRoutes []ingressRouteEntry
+	var mainRoutes []ingressRouteEntry
+
 	for _, rule := range ing.Rules {
 		for _, p := range rule.Paths {
-			routes = append(routes, ingressRouteEntry{
+			baseMatch := traefikMatchRule(rule.Host, p.Path, p.PathType)
+			routeMatch := baseMatch
+			priority := 0
+			if isCanaryRule {
+				priority = 1000
+				if len(canaryClauses) == 1 {
+					routeMatch += " && " + canaryClauses[0]
+				} else {
+					routeMatch += " && (" + strings.Join(canaryClauses, " || ") + ")"
+				}
+			}
+
+			mws := append([]string{}, nonRedirectMWs...)
+			if rewrites.PerPath {
+				if perPathMW, ok := rewrites.ByPath[normalizeIngressPath(p.Path)]; ok {
+					mws = append(mws, perPathMW)
+				}
+			}
+
+			var services []traefikServiceRef
+			attachments := plan.primaryTargets[ingKey][routeMatchKey{Host: rule.Host, Path: normalizeIngressPath(p.Path)}]
+			if len(attachments) > 0 {
+				totalCanaryWeight := 0
+				for _, att := range attachments {
+					totalCanaryWeight += att.Weight
+				}
+				primaryWeight := 100 - totalCanaryWeight
+				if primaryWeight < 0 {
+					primaryWeight = 0
+				}
+				services = append(services, buildServiceRef(ing, p, &primaryWeight))
+				for i := range attachments {
+					att := attachments[i]
+					w := att.Weight
+					services = append(services, buildServiceRef(att.Ingress, att.Path, &w))
+				}
+			} else {
+				services = append(services, buildServiceRef(ing, p, standaloneWeight))
+			}
+
+			mainRoutes = append(mainRoutes, ingressRouteEntry{
 				Host:        rule.Host,
-				Match:       traefikMatchRule(rule.Host, p.Path, p.PathType),
-				ServiceName: p.ServiceName,
-				Port:        formatTraefikPort(p),
+				Match:       routeMatch,
+				Priority:    priority,
+				Middlewares: mws,
+				Services:    services,
+			})
+			redirectRoutes = append(redirectRoutes, ingressRouteEntry{
+				Host:        rule.Host,
+				Match:       routeMatch,
+				Priority:    priority,
+				Middlewares: []string{ing.Name + "-redirect-https"},
+				Services:    services,
 			})
 		}
 	}
 
 	extraKeys := preservedAnnotations(ing)
+	notes := routeMigrationNotes(ing, plan, standaloneWeightedCanary)
 	sslRedirect := ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true"
 	hasTLS := len(ing.TLS) > 0
-	nonRedirectMWs := middlewareBaseNames(ing, false)
 
 	var b strings.Builder
+	wroteNotes := false
+	consumeNotes := func() []string {
+		if wroteNotes {
+			return nil
+		}
+		wroteNotes = true
+		return notes
+	}
+
 	if sslRedirect {
-		writeIngressRouteDoc(&b, ing.Name+"-redirect", ing.Namespace, ing.Annotations, extraKeys,
-			[]string{"web"}, routes, []string{ing.Name + "-redirect-https"}, false, "")
+		writeIngressRouteDoc(&b, ing.Name+"-redirect", ing.Namespace, ing.Annotations, extraKeys, consumeNotes(),
+			[]string{"web"}, redirectRoutes, false, "")
 	}
 
 	if sslRedirect || hasTLS {
 		var secretOrder []string
 		bySecret := make(map[string][]ingressRouteEntry)
-		for _, r := range routes {
+		for _, r := range mainRoutes {
 			sec := tlsSecretForHost(ing, r.Host)
 			if _, seen := bySecret[sec]; !seen {
 				secretOrder = append(secretOrder, sec)
@@ -480,24 +717,28 @@ func generateIngressRoute(ing scanner.IngressInfo) generator.GeneratedFile {
 			if i > 0 {
 				routeName = fmt.Sprintf("%s-%d", ing.Name, i+1)
 			}
-			writeIngressRouteDoc(&b, routeName, ing.Namespace, ing.Annotations, extraKeys,
-				[]string{"websecure"}, bySecret[sec], nonRedirectMWs, true, sec)
+			writeIngressRouteDoc(&b, routeName, ing.Namespace, ing.Annotations, extraKeys, consumeNotes(),
+				[]string{"websecure"}, bySecret[sec], true, sec)
 		}
 	} else {
-		writeIngressRouteDoc(&b, ing.Name, ing.Namespace, ing.Annotations, extraKeys,
-			[]string{"web"}, routes, nonRedirectMWs, false, "")
+		writeIngressRouteDoc(&b, ing.Name, ing.Namespace, ing.Annotations, extraKeys, consumeNotes(),
+			[]string{"web"}, mainRoutes, false, "")
 	}
 
 	return generator.GeneratedFile{
 		RelPath:     fmt.Sprintf("03-ingresses/%s-%s.yaml", ing.Namespace, ing.Name),
 		Content:     b.String(),
-		Description: fmt.Sprintf("Traefik IngressRoute for %s/%s (regex routing)", ing.Namespace, ing.Name),
+		Description: fmt.Sprintf("Traefik IngressRoute for %s/%s", ing.Namespace, ing.Name),
 		Category:    "ingress",
 	}
 }
 
 func generateUpdatedIngress(ing scanner.IngressInfo) generator.GeneratedFile {
 	var b strings.Builder
+
+	for _, note := range routeMigrationNotes(ing, canaryPlan{}, false) {
+		fmt.Fprintf(&b, "# %s\n", note)
+	}
 
 	fmt.Fprintf(&b, `apiVersion: networking.k8s.io/v1
 kind: Ingress
