@@ -4,11 +4,10 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/kube-migrate/kube-migrate/pkg/generator"
+	"github.com/kube-migrate/kube-migrate/pkg/migrator"
 	"github.com/kube-migrate/kube-migrate/pkg/scanner"
 )
 
@@ -90,7 +89,7 @@ func buildIPAllowListMiddleware(ing scanner.IngressInfo) string {
 		return ""
 	}
 	var cidrs strings.Builder
-	for _, c := range splitTrimCSV(ips) {
+	for _, c := range migrator.SplitTrimCSV(ips) {
 		fmt.Fprintf(&cidrs, "\n      - %q", c)
 	}
 	if cidrs.Len() == 0 {
@@ -112,7 +111,7 @@ func buildInFlightReqMiddleware(ing scanner.IngressInfo) string {
 	if !ok {
 		return ""
 	}
-	amount, valid := parsePositiveInt(raw)
+	amount, valid := migrator.ParsePositiveInt(raw)
 	if !valid {
 		return ""
 	}
@@ -146,7 +145,7 @@ spec:
     address: %q`, ing.Name, ing.Namespace, authURL)
 
 	if headers, ok := ing.NginxAnnotations["auth-response-headers"]; ok {
-		respHeaders := splitTrimCSV(headers)
+		respHeaders := migrator.SplitTrimCSV(headers)
 		if len(respHeaders) > 0 {
 			b.WriteString("\n    authResponseHeaders:")
 			for _, h := range respHeaders {
@@ -167,11 +166,11 @@ func buildCORSMiddleware(ing scanner.IngressInfo) string {
 
 	methods := []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
 	if raw, ok := ing.NginxAnnotations["cors-allow-methods"]; ok && strings.TrimSpace(raw) != "" {
-		methods = splitTrimCSV(raw)
+		methods = migrator.SplitTrimCSV(raw)
 	}
 	origins := []string{"*"}
 	if raw, ok := ing.NginxAnnotations["cors-allow-origin"]; ok && strings.TrimSpace(raw) != "" {
-		origins = splitTrimCSV(raw)
+		origins = migrator.SplitTrimCSV(raw)
 	}
 	maxAge := "86400"
 	if raw, ok := ing.NginxAnnotations["cors-max-age"]; ok && strings.TrimSpace(raw) != "" {
@@ -197,13 +196,13 @@ spec:
 	}
 	if raw, ok := ing.NginxAnnotations["cors-allow-headers"]; ok && strings.TrimSpace(raw) != "" {
 		cors.WriteString("\n    accessControlAllowHeaders:")
-		for _, h := range splitTrimCSV(raw) {
+		for _, h := range migrator.SplitTrimCSV(raw) {
 			fmt.Fprintf(&cors, "\n      - %q", h)
 		}
 	}
 	if raw, ok := ing.NginxAnnotations["cors-expose-headers"]; ok && strings.TrimSpace(raw) != "" {
 		cors.WriteString("\n    accessControlExposeHeaders:")
-		for _, h := range splitTrimCSV(raw) {
+		for _, h := range migrator.SplitTrimCSV(raw) {
 			fmt.Fprintf(&cors, "\n      - %q", h)
 		}
 	}
@@ -211,38 +210,9 @@ spec:
 	return cors.String()
 }
 
-func hstsEnabled(ing scanner.IngressInfo) bool {
-	if raw, ok := ing.NginxAnnotations["hsts"]; ok {
-		val := strings.ToLower(strings.TrimSpace(raw))
-		if val == "false" {
-			return false
-		}
-		if val == "true" {
-			return true
-		}
-	}
-	if _, ok := parseHSTSMaxAge(ing.NginxAnnotations["hsts-max-age"]); ok {
-		return true
-	}
-	return ing.NginxAnnotations["hsts-include-subdomains"] == "true" || ing.NginxAnnotations["hsts-preload"] == "true"
-}
-
-func parseHSTSMaxAge(raw string) (int64, bool) {
-	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimSuffix(strings.ToLower(trimmed), "s")
-	if trimmed == "" {
-		return 0, false
-	}
-	v, err := strconv.ParseInt(trimmed, 10, 64)
-	if err != nil || v < 0 {
-		return 0, false
-	}
-	return v, true
-}
-
 func buildHeadersMiddleware(ing scanner.IngressInfo) string {
-	useHSTS := hstsEnabled(ing)
-	reqHeaders, configMapRef := parseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"])
+	useHSTS := migrator.HSTSEnabled(ing)
+	reqHeaders, configMapRef := migrator.ParseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"])
 
 	if !useHSTS && len(reqHeaders) == 0 {
 		return ""
@@ -260,7 +230,7 @@ spec:
 
 	if useHSTS {
 		stsSeconds := int64(15724800)
-		if parsed, ok := parseHSTSMaxAge(ing.NginxAnnotations["hsts-max-age"]); ok {
+		if parsed, ok := migrator.ParseHSTSMaxAge(ing.NginxAnnotations["hsts-max-age"]); ok {
 			stsSeconds = parsed
 		}
 		fmt.Fprintf(&b, "\n    stsSeconds: %d", stsSeconds)
@@ -290,8 +260,8 @@ spec:
 }
 
 func buildBufferingMiddleware(ing scanner.IngressInfo) string {
-	maxReq, hasMaxReq := parseNginxByteSize(ing.NginxAnnotations["proxy-body-size"])
-	memReq, hasMemReq := parseNginxByteSize(ing.NginxAnnotations["client-body-buffer-size"])
+	maxReq, hasMaxReq := migrator.ParseNginxByteSize(ing.NginxAnnotations["proxy-body-size"])
+	memReq, hasMemReq := migrator.ParseNginxByteSize(ing.NginxAnnotations["client-body-buffer-size"])
 
 	if !hasMaxReq && !hasMemReq {
 		return ""
@@ -320,7 +290,7 @@ func buildErrorsMiddleware(ing scanner.IngressInfo) string {
 	if !ok {
 		return ""
 	}
-	statuses := splitTrimCSV(raw)
+	statuses := migrator.SplitTrimCSV(raw)
 	if len(statuses) == 0 {
 		return ""
 	}
@@ -409,7 +379,7 @@ spec:
 	var uniquePaths []string
 	for _, rule := range ing.Rules {
 		for _, p := range rule.Paths {
-			pathKey := normalizeIngressPath(p.Path)
+			pathKey := migrator.NormalizeIngressPath(p.Path)
 			if !seen[pathKey] {
 				seen[pathKey] = true
 				uniquePaths = append(uniquePaths, pathKey)
@@ -483,9 +453,9 @@ spec:
 }
 
 func buildServersTransport(ing scanner.IngressInfo) string {
-	dial, hasDial := normalizeDuration(ing.NginxAnnotations["proxy-connect-timeout"])
-	respHdr, hasRespHdr := normalizeDuration(ing.NginxAnnotations["proxy-read-timeout"])
-	idleConn, hasIdleConn := normalizeDuration(ing.NginxAnnotations["proxy-send-timeout"])
+	dial, hasDial := migrator.NormalizeDuration(ing.NginxAnnotations["proxy-connect-timeout"])
+	respHdr, hasRespHdr := migrator.NormalizeDuration(ing.NginxAnnotations["proxy-read-timeout"])
+	idleConn, hasIdleConn := migrator.NormalizeDuration(ing.NginxAnnotations["proxy-send-timeout"])
 
 	if !hasDial && !hasRespHdr && !hasIdleConn {
 		return ""
@@ -527,10 +497,10 @@ func middlewareBaseNames(ing scanner.IngressInfo, includeRedirect bool) []string
 	if _, ok := ing.NginxAnnotations["limit-rps"]; ok {
 		names = append(names, ing.Name+"-rate-limit")
 	}
-	if len(splitTrimCSV(ing.NginxAnnotations["whitelist-source-range"])) > 0 {
+	if len(migrator.SplitTrimCSV(ing.NginxAnnotations["whitelist-source-range"])) > 0 {
 		names = append(names, ing.Name+"-ip-allowlist")
 	}
-	if _, ok := parsePositiveInt(ing.NginxAnnotations["limit-connections"]); ok {
+	if _, ok := migrator.ParsePositiveInt(ing.NginxAnnotations["limit-connections"]); ok {
 		names = append(names, ing.Name+"-in-flight-req")
 	}
 	if _, ok := ing.NginxAnnotations["auth-url"]; ok {
@@ -555,127 +525,4 @@ func middlewareBaseNames(ing scanner.IngressInfo, includeRedirect bool) []string
 		names = append(names, ing.Name+"-redirect-https")
 	}
 	return names
-}
-
-func parsePositiveInt(raw string) (int64, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, false
-	}
-	v, err := strconv.ParseInt(trimmed, 10, 64)
-	if err != nil || v <= 0 {
-		return 0, false
-	}
-	return v, true
-}
-
-func parseNonNegativeInt(raw string) (int, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, false
-	}
-	v, err := strconv.Atoi(trimmed)
-	if err != nil || v < 0 {
-		return 0, false
-	}
-	return v, true
-}
-
-// parseNginxByteSize converts NGINX size strings (e.g. "0", "10m", "512k", "1g", "1048576") to bytes.
-func parseNginxByteSize(raw string) (int64, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, false
-	}
-	lower := strings.ToLower(trimmed)
-
-	byteUnits := []struct {
-		suffix string
-		mult   int64
-	}{
-		{"gi", 1024 * 1024 * 1024},
-		{"gb", 1024 * 1024 * 1024},
-		{"g", 1024 * 1024 * 1024},
-		{"mi", 1024 * 1024},
-		{"mb", 1024 * 1024},
-		{"m", 1024 * 1024},
-		{"ki", 1024},
-		{"kb", 1024},
-		{"k", 1024},
-	}
-
-	var mult int64 = 1
-	numStr := lower
-	for _, u := range byteUnits {
-		if strings.HasSuffix(lower, u.suffix) {
-			mult = u.mult
-			numStr = strings.TrimSuffix(lower, u.suffix)
-			break
-		}
-	}
-
-	val, err := strconv.ParseInt(strings.TrimSpace(numStr), 10, 64)
-	if err != nil || val < 0 {
-		return 0, false
-	}
-	return val * mult, true
-}
-
-func normalizeDuration(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", false
-	}
-	if secs, err := strconv.Atoi(trimmed); err == nil {
-		if secs <= 0 {
-			return "", false
-		}
-		return fmt.Sprintf("%ds", secs), true
-	}
-	d, err := time.ParseDuration(trimmed)
-	if err != nil || d <= 0 {
-		return "", false
-	}
-	return trimmed, true
-}
-
-func parseProxySetHeaders(raw string) (map[string]string, string) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, ""
-	}
-	// If no '=' or ':' exists, treat it as an ingress-nginx ConfigMap reference (e.g. "default/custom-headers").
-	if !strings.ContainsAny(trimmed, ":=") {
-		return nil, trimmed
-	}
-
-	headers := make(map[string]string)
-	lines := strings.FieldsFunc(trimmed, func(r rune) bool {
-		return r == '\n' || r == ';'
-	})
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var k, v string
-		if idx := strings.IndexAny(line, ":="); idx > 0 {
-			k = strings.TrimSpace(line[:idx])
-			v = strings.TrimSpace(line[idx+1:])
-		}
-		if k != "" {
-			headers[k] = v
-		}
-	}
-	if len(headers) == 0 {
-		return nil, trimmed
-	}
-	return headers, ""
-}
-
-func normalizeIngressPath(path string) string {
-	if path == "" {
-		return "/"
-	}
-	return path
 }

@@ -2,16 +2,14 @@ package gatewayapi
 
 import (
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
 	"github.com/kube-migrate/kube-migrate/pkg/generator"
+	"github.com/kube-migrate/kube-migrate/pkg/migrator"
 	"github.com/kube-migrate/kube-migrate/pkg/scanner"
 )
 
@@ -38,32 +36,54 @@ func NewMigrator() *Migrator {
 
 // Migrate generates all files for Gateway API migration.
 func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisReport) ([]generator.GeneratedFile, error) {
+	var routeAndPolicyFiles []generator.GeneratedFile
+	needsExperimental := false
+
+	// Gateway resources
+	listeners, hostToListener := buildTLSListeners(scan)
+	routeAndPolicyFiles = append(routeAndPolicyFiles, generateGatewayClass())
+	routeAndPolicyFiles = append(routeAndPolicyFiles, generateGateway(listeners))
+	routeAndPolicyFiles = append(routeAndPolicyFiles, generateReferenceGrants(listeners)...)
+
+	plans := migrator.BuildCanaryPlans(scan.Ingresses)
+
+	// HTTPRoutes
+	for _, ing := range scan.Ingresses {
+		key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
+		if plans.MergedWeighted[key] {
+			continue
+		}
+		routes, expRoutes := generateHTTPRoutes(ing, hostToListener, plans)
+		if expRoutes {
+			needsExperimental = true
+		}
+		routeAndPolicyFiles = append(routeAndPolicyFiles, routes...)
+	}
+
+	// Policies
+	for _, ing := range scan.Ingresses {
+		key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
+		if plans.MergedWeighted[key] {
+			continue
+		}
+		policies, expPolicies := generatePolicies(ing)
+		if expPolicies {
+			needsExperimental = true
+		}
+		routeAndPolicyFiles = append(routeAndPolicyFiles, policies...)
+	}
+
 	var files []generator.GeneratedFile
 
 	// 1. CRD install
-	files = append(files, generateCRDInstall())
+	files = append(files, generateCRDInstall(needsExperimental))
 
 	// 2. Envoy Gateway install
 	files = append(files, generateEnvoyGatewayInstall())
 	files = append(files, generateEnvoyGatewayValues())
 
-	// 3. Gateway resources
-	listeners, hostToListener := buildTLSListeners(scan)
-	files = append(files, generateGatewayClass())
-	files = append(files, generateGateway(listeners))
-	files = append(files, generateReferenceGrants(listeners)...)
-
-	// 4. HTTPRoutes
-	for _, ing := range scan.Ingresses {
-		routes := generateHTTPRoutes(ing, hostToListener)
-		files = append(files, routes...)
-	}
-
-	// 5. Policies
-	for _, ing := range scan.Ingresses {
-		policies := generatePolicies(ing)
-		files = append(files, policies...)
-	}
+	// 3-5. Gateway, HTTPRoutes, and Policies
+	files = append(files, routeAndPolicyFiles...)
 
 	// 6. Verify
 	files = append(files, generateVerifyScript(scan))
@@ -74,7 +94,13 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	return files, nil
 }
 
-func generateCRDInstall() generator.GeneratedFile {
+func generateCRDInstall(experimental bool) generator.GeneratedFile {
+	bundle := "standard-install.yaml"
+	note := "# Installing Standard channel Gateway API CRDs"
+	if experimental {
+		bundle = "experimental-install.yaml"
+		note = "# Installing Experimental channel CRDs (required for BackendTLSPolicy / sessionPersistence)"
+	}
 	return generator.GeneratedFile{
 		RelPath: "01-install-gateway-api-crds/install.sh",
 		Content: fmt.Sprintf(`#!/bin/bash
@@ -84,12 +110,13 @@ echo "=== Installing Gateway API CRDs ==="
 echo "This is safe — it only registers API types, no traffic changes"
 echo ""
 
-kubectl apply --server-side --force-conflicts -f https://github.com/kubernetes-sigs/gateway-api/releases/download/%s/standard-install.yaml
+%s
+kubectl apply --server-side --force-conflicts -f https://github.com/kubernetes-sigs/gateway-api/releases/download/%s/%s
 
 echo ""
 echo "✅ Gateway API CRDs installed"
 kubectl get crd | grep gateway
-`, gatewayAPIVersion),
+`, note, gatewayAPIVersion, bundle),
 		Description: "Gateway API CRD install script",
 		Category:    "install",
 	}
@@ -298,8 +325,15 @@ spec:
 	return files
 }
 
-func generateHTTPRoutes(ing scanner.IngressInfo, hostToListener map[string]string) []generator.GeneratedFile {
+type headerMatchSpec struct {
+	Type  string
+	Name  string
+	Value string
+}
+
+func generateHTTPRoutes(ing scanner.IngressInfo, hostToListener map[string]string, plan migrator.CanaryPlan) ([]generator.GeneratedFile, bool) {
 	var files []generator.GeneratedFile
+	usesExperimental := false
 
 	// Generate redirect route (HTTP→HTTPS) if ssl-redirect or force-ssl-redirect is enabled
 	sslRedirect := ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true"
@@ -355,8 +389,26 @@ spec:
 		sort.Strings(matchedListeners)
 	}
 
-	// Generate main HTTPRoute
+	headerMatchers := canaryHeaderMatches(ing)
+	standaloneWeightedCanary := false
+	var standaloneWeight *int
+	if ing.NginxAnnotations["canary"] == "true" && len(headerMatchers) == 0 {
+		standaloneWeightedCanary = true
+		w, ok := migrator.ParseNonNegativeInt(ing.NginxAnnotations["canary-weight"])
+		if !ok {
+			w = 0
+		}
+		if w > 100 {
+			w = 100
+		}
+		standaloneWeight = &w
+	}
+
 	var b strings.Builder
+	for _, note := range routeMigrationNotes(ing, plan, standaloneWeightedCanary) {
+		fmt.Fprintf(&b, "# %s\n", note)
+	}
+
 	fmt.Fprintf(&b, `apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -386,7 +438,14 @@ spec:
 		}
 	}
 
+	ingKey := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
 	rewriteTarget, hasRewrite := ing.NginxAnnotations["rewrite-target"]
+	sharedFilterItems := buildSharedHeaderFilters(ing)
+	sessionBlock, hasSticky := buildSessionPersistenceBlock(ing)
+	if hasSticky {
+		usesExperimental = true
+	}
+
 	b.WriteString("  rules:\n")
 	for _, rule := range ing.Rules {
 		for _, path := range rule.Paths {
@@ -400,29 +459,50 @@ spec:
 			}
 
 			matchValue := path.Path
-			filterYAML := ""
+			var ruleFilterItems []string
+			filterTodo := ""
 			if hasRewrite {
-				matchType, matchValue, filterYAML = resolveURLRewrite(matchType, matchValue, rewriteTarget)
-			}
-			portVal := path.ServicePort
-			portComment := ""
-			if portVal <= 0 {
-				portVal = 80
-				if path.ServicePortName != "" {
-					portComment = fmt.Sprintf(" # TODO: Gateway API requires numeric port (source named port: %s)", path.ServicePortName)
+				var rewriteItem string
+				matchType, matchValue, rewriteItem, filterTodo = resolveURLRewrite(matchType, matchValue, rewriteTarget)
+				if rewriteItem != "" {
+					ruleFilterItems = append(ruleFilterItems, rewriteItem)
 				}
 			}
+			ruleFilterItems = append(ruleFilterItems, sharedFilterItems...)
 
-			fmt.Fprintf(&b, `    - matches:
-        - path:
-            type: %s
-            value: %s
-      backendRefs:
-        - name: %s
-          port: %d%s
-`, matchType, matchValue, path.ServiceName, portVal, portComment)
-			if filterYAML != "" {
-				b.WriteString(filterYAML)
+			writeRuleMatches(&b, matchType, matchValue, headerMatchers)
+			b.WriteString("      backendRefs:\n")
+
+			attachments := plan.PrimaryTargets[ingKey][migrator.RouteMatchKey{Host: rule.Host, Path: migrator.NormalizeIngressPath(path.Path)}]
+			if len(attachments) > 0 {
+				totalCanary := 0
+				for _, att := range attachments {
+					totalCanary += att.Weight
+				}
+				primaryWeight := 100 - totalCanary
+				if primaryWeight < 0 {
+					primaryWeight = 0
+				}
+				writeBackendRef(&b, path.ServiceName, path.ServicePort, path.ServicePortName, &primaryWeight)
+				for _, att := range attachments {
+					w := att.Weight
+					writeBackendRef(&b, att.Path.ServiceName, att.Path.ServicePort, att.Path.ServicePortName, &w)
+				}
+			} else {
+				writeBackendRef(&b, path.ServiceName, path.ServicePort, path.ServicePortName, standaloneWeight)
+			}
+
+			if filterTodo != "" {
+				b.WriteString(filterTodo)
+			}
+			if len(ruleFilterItems) > 0 {
+				b.WriteString("      filters:\n")
+				for _, item := range ruleFilterItems {
+					b.WriteString(item)
+				}
+			}
+			if sessionBlock != "" {
+				b.WriteString(sessionBlock)
 			}
 		}
 	}
@@ -434,33 +514,195 @@ spec:
 		Category:    "httproute",
 	})
 
-	return files
+	return files, usesExperimental
+}
+
+func writeRuleMatches(b *strings.Builder, matchType, matchValue string, headerMatchers []headerMatchSpec) {
+	b.WriteString("    - matches:\n")
+	if len(headerMatchers) == 0 {
+		fmt.Fprintf(b, `        - path:
+            type: %s
+            value: %s
+`, matchType, matchValue)
+		return
+	}
+	for _, hm := range headerMatchers {
+		fmt.Fprintf(b, `        - path:
+            type: %s
+            value: %s
+          headers:
+            - type: %s
+              name: %q
+              value: %q
+`, matchType, matchValue, hm.Type, hm.Name, hm.Value)
+	}
+}
+
+func writeBackendRef(b *strings.Builder, svcName string, port int32, portName string, weight *int) {
+	portVal := port
+	portComment := ""
+	if portVal <= 0 {
+		portVal = 80
+		if portName != "" {
+			portComment = fmt.Sprintf(" # TODO: Gateway API requires numeric port (source named port: %s)", portName)
+		}
+	}
+	fmt.Fprintf(b, "        - name: %s\n          port: %d%s\n", svcName, portVal, portComment)
+	if weight != nil {
+		fmt.Fprintf(b, "          weight: %d\n", *weight)
+	}
+}
+
+func canaryHeaderMatches(ing scanner.IngressInfo) []headerMatchSpec {
+	if ing.NginxAnnotations["canary"] != "true" {
+		return nil
+	}
+	var specs []headerMatchSpec
+	if hdr := strings.TrimSpace(ing.NginxAnnotations["canary-by-header"]); hdr != "" {
+		if pat := strings.TrimSpace(ing.NginxAnnotations["canary-by-header-pattern"]); pat != "" {
+			specs = append(specs, headerMatchSpec{Type: "RegularExpression", Name: hdr, Value: pat})
+		} else {
+			val := strings.TrimSpace(ing.NginxAnnotations["canary-by-header-value"])
+			if val == "" {
+				val = "always"
+			}
+			specs = append(specs, headerMatchSpec{Type: "Exact", Name: hdr, Value: val})
+		}
+	}
+	if cookie := strings.TrimSpace(ing.NginxAnnotations["canary-by-cookie"]); cookie != "" {
+		specs = append(specs, headerMatchSpec{
+			Type:  "RegularExpression",
+			Name:  "Cookie",
+			Value: fmt.Sprintf(`(?:^|;\s*)%s=always(?:;|$)`, regexp.QuoteMeta(cookie)),
+		})
+	}
+	return specs
+}
+
+func buildSharedHeaderFilters(ing scanner.IngressInfo) []string {
+	var filters []string
+
+	if reqHeaders, _ := migrator.ParseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"]); len(reqHeaders) > 0 {
+		keys := make([]string, 0, len(reqHeaders))
+		for k := range reqHeaders {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
+		var fb strings.Builder
+		fb.WriteString("        - type: RequestHeaderModifier\n          requestHeaderModifier:\n            set:\n")
+		for _, k := range keys {
+			fmt.Fprintf(&fb, "              - name: %q\n                value: %q\n", k, reqHeaders[k])
+		}
+		filters = append(filters, fb.String())
+	}
+
+	if migrator.HSTSEnabled(ing) {
+		stsSeconds := int64(15724800)
+		if parsed, ok := migrator.ParseHSTSMaxAge(ing.NginxAnnotations["hsts-max-age"]); ok {
+			stsSeconds = parsed
+		}
+		hstsVal := fmt.Sprintf("max-age=%d", stsSeconds)
+		if ing.NginxAnnotations["hsts-include-subdomains"] == "true" {
+			hstsVal += "; includeSubDomains"
+		}
+		if ing.NginxAnnotations["hsts-preload"] == "true" {
+			hstsVal += "; preload"
+		}
+		filters = append(filters, fmt.Sprintf(`        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              - name: Strict-Transport-Security
+                value: %q
+`, hstsVal))
+	}
+
+	return filters
+}
+
+func buildSessionPersistenceBlock(ing scanner.IngressInfo) (string, bool) {
+	if !strings.EqualFold(strings.TrimSpace(ing.NginxAnnotations["affinity"]), "cookie") {
+		return "", false
+	}
+
+	sessionName := strings.TrimSpace(ing.NginxAnnotations["session-cookie-name"])
+	if sessionName == "" {
+		sessionName = "INGRESSCOOKIE"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, `      sessionPersistence:
+        type: Cookie
+        sessionName: %q
+`, sessionName)
+
+	if maxAge, ok := migrator.ParsePositiveInt(ing.NginxAnnotations["session-cookie-max-age"]); ok {
+		fmt.Fprintf(&b, "        absoluteTimeout: %ds\n", maxAge)
+		b.WriteString("        cookieConfig:\n          lifetimeType: Permanent\n")
+	} else {
+		b.WriteString("        cookieConfig:\n          lifetimeType: Session\n")
+	}
+	return b.String(), true
+}
+
+func routeMigrationNotes(ing scanner.IngressInfo, plan migrator.CanaryPlan, standaloneWeightedCanary bool) []string {
+	var notes []string
+	if _, cmRef := migrator.ParseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"]); cmRef != "" {
+		notes = append(notes, fmt.Sprintf("TODO: proxy-set-headers references ConfigMap %q — copy keys into RequestHeaderModifier filter", cmRef))
+	}
+	for _, key := range []string{"proxy-body-size", "client-body-buffer-size"} {
+		if v := strings.TrimSpace(ing.NginxAnnotations[key]); v != "" {
+			notes = append(notes, fmt.Sprintf("TODO: %s=%q has no core Gateway API equivalent — configure EnvoyPatchPolicy or ClientTrafficPolicy.connection.bufferLimit if needed", key, v))
+		}
+	}
+	if errPages := strings.TrimSpace(ing.NginxAnnotations["custom-http-errors"]); errPages != "" {
+		notes = append(notes, fmt.Sprintf("TODO: custom-http-errors=%q requires EnvoyPatchPolicy or custom error response handling", errPages))
+	}
+	proto := strings.ToUpper(strings.TrimSpace(ing.NginxAnnotations["backend-protocol"]))
+	switch proto {
+	case "", "HTTP":
+	case "GRPC":
+		notes = append(notes, "TODO: backend-protocol=GRPC — ensure backend Service port sets appProtocol: kubernetes.io/h2c")
+	case "HTTPS", "GRPCS":
+		notes = append(notes, fmt.Sprintf("TODO: backend-protocol=%s — create a BackendTLSPolicy targeting the backend Service", proto))
+	default:
+		notes = append(notes, fmt.Sprintf("TODO: backend-protocol=%q is not supported natively in Gateway API", proto))
+	}
+	if strings.EqualFold(strings.TrimSpace(ing.NginxAnnotations["affinity"]), "cookie") {
+		if ing.NginxAnnotations["session-cookie-path"] != "" || ing.NginxAnnotations["session-cookie-secure"] != "" || ing.NginxAnnotations["session-cookie-samesite"] != "" {
+			notes = append(notes, "NOTE: Gateway API sessionPersistence does not expose custom cookie path, secure, or sameSite attributes")
+		}
+	}
+	key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
+	notes = append(notes, plan.PrimaryNotes[key]...)
+	if standaloneWeightedCanary {
+		notes = append(notes, "TODO: no matching primary Ingress found in scan; add primary backendRef with remaining weight before applying")
+	}
+	return notes
 }
 
 var regexPrefixPattern = regexp.MustCompile(`^\^?(/[A-Za-z0-9._-]+)(?:\(/\|\$\)\(\.\*\)|/\(\.\*\))$`)
 var captureSuffixPattern = regexp.MustCompile(`^(.*)/\$[0-9]+$`)
 
-func resolveURLRewrite(matchType, matchValue, rewriteTarget string) (string, string, string) {
+func resolveURLRewrite(matchType, matchValue, rewriteTarget string) (string, string, string, string) {
 	if !strings.Contains(rewriteTarget, "$") {
 		switch matchType {
 		case "PathPrefix":
-			return matchType, matchValue, fmt.Sprintf(`      filters:
-        - type: URLRewrite
+			return matchType, matchValue, fmt.Sprintf(`        - type: URLRewrite
           urlRewrite:
             path:
               type: ReplacePrefixMatch
               replacePrefixMatch: %s
-`, rewriteTarget)
+`, rewriteTarget), ""
 		case "Exact":
-			return matchType, matchValue, fmt.Sprintf(`      filters:
-        - type: URLRewrite
+			return matchType, matchValue, fmt.Sprintf(`        - type: URLRewrite
           urlRewrite:
             path:
               type: ReplaceFullPath
               replaceFullPath: %s
-`, rewriteTarget)
+`, rewriteTarget), ""
 		default:
-			return matchType, matchValue, fmt.Sprintf("      # TODO: Gateway API URLRewrite ReplacePrefixMatch requires PathPrefix; configure rewrite for %q\n", rewriteTarget)
+			return matchType, matchValue, "", fmt.Sprintf("      # TODO: Gateway API URLRewrite ReplacePrefixMatch requires PathPrefix; configure rewrite for %q\n", rewriteTarget)
 		}
 	}
 
@@ -473,249 +715,18 @@ func resolveURLRewrite(matchType, matchValue, rewriteTarget string) (string, str
 			if cm := captureSuffixPattern.FindStringSubmatch(rewriteTarget); len(cm) == 2 && cm[1] != "" {
 				replacement = cm[1]
 			}
-			return "PathPrefix", prefix, fmt.Sprintf(`      filters:
-        - type: URLRewrite
+			return "PathPrefix", prefix, fmt.Sprintf(`        - type: URLRewrite
           urlRewrite:
             path:
               type: ReplacePrefixMatch
               replacePrefixMatch: %s
-`, replacement)
+`, replacement), ""
 		}
-		return matchType, matchValue, fmt.Sprintf("      # TODO: rewrite-target %q uses regex capture groups; configure URLRewrite or EnvoyPatchPolicy manually\n", rewriteTarget)
+		return matchType, matchValue, "", fmt.Sprintf("      # TODO: rewrite-target %q uses regex capture groups; configure URLRewrite or EnvoyPatchPolicy manually\n", rewriteTarget)
 	}
 
 	// Non-regex path on an Ingress that also uses a capture-group rewrite-target (e.g., "/" or "/ws"): do not attach /$2.
-	return matchType, matchValue, ""
-}
-
-func generatePolicies(ing scanner.IngressInfo) []generator.GeneratedFile {
-	var files []generator.GeneratedFile
-
-	// Merge BackendTrafficPolicy (rate limit + timeout) into a single resource per HTTPRoute
-	// so Envoy Gateway does not report conflicting policies on the same targetRef.
-	rps, hasRateLimit := ing.NginxAnnotations["limit-rps"]
-	timeoutRaw, hasTimeout := ing.NginxAnnotations["proxy-read-timeout"]
-	if hasRateLimit || hasTimeout {
-		var b strings.Builder
-		fmt.Fprintf(&b, `apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: BackendTrafficPolicy
-metadata:
-  name: %s-traffic-policy
-  namespace: %s
-spec:
-  targetRefs:
-    - group: gateway.networking.k8s.io
-      kind: HTTPRoute
-      name: %s
-`, ing.Name, ing.Namespace, ing.Name)
-
-		if hasRateLimit {
-			fmt.Fprintf(&b, `  rateLimit:
-    type: Local
-    local:
-      rules:
-        - limit:
-            requests: %s
-            unit: Second
-`, strings.TrimSpace(rps))
-		}
-
-		if hasTimeout {
-			reqSec, connectSec := normalizeTimeouts(timeoutRaw)
-			fmt.Fprintf(&b, `  timeout:
-    tcp:
-      connectTimeout: %ds
-    http:
-      requestTimeout: %ds
-`, connectSec, reqSec)
-		}
-
-		files = append(files, generator.GeneratedFile{
-			RelPath:     fmt.Sprintf("05-policies/%s-%s-traffic-policy.yaml", ing.Namespace, ing.Name),
-			Content:     b.String(),
-			Description: fmt.Sprintf("BackendTrafficPolicy for %s/%s", ing.Namespace, ing.Name),
-			Category:    "policy",
-		})
-	}
-
-	// Auth policy
-	if authURL, ok := ing.NginxAnnotations["auth-url"]; ok {
-		target := parseExtAuthURL(authURL, ing.Namespace)
-		backendName := target.ServiceName
-		if target.IsExternal {
-			backendName = fmt.Sprintf("%s-ext-auth", ing.Name)
-			files = append(files, generateExtAuthBackend(ing, backendName, target))
-		}
-
-		var b strings.Builder
-		fmt.Fprintf(&b, `apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: SecurityPolicy
-metadata:
-  name: %s-ext-auth
-  namespace: %s
-spec:
-  targetRefs:
-    - group: gateway.networking.k8s.io
-      kind: HTTPRoute
-      name: %s
-  extAuth:
-    http:
-      backendRefs:
-`, ing.Name, ing.Namespace, ing.Name)
-		if target.IsExternal {
-			fmt.Fprintf(&b, `        - group: gateway.envoyproxy.io
-          kind: Backend
-          name: %s
-          port: %d
-`, backendName, target.Port)
-		} else {
-			fmt.Fprintf(&b, `        - name: %s
-          port: %d
-`, backendName, target.Port)
-			if target.Namespace != "" && target.Namespace != ing.Namespace {
-				fmt.Fprintf(&b, "          namespace: %s\n", target.Namespace)
-			}
-		}
-		if target.Note != "" {
-			fmt.Fprintf(&b, "      %s\n", target.Note)
-		} else if target.IsExternal && target.IsHTTPS {
-			fmt.Fprintf(&b, "      # TODO: external HTTPS auth-url %q uses Backend %s; configure BackendTLSPolicy if upstream TLS verification is required\n", authURL, backendName)
-		}
-		fmt.Fprintf(&b, "      path: %q\n", target.Path)
-
-		if headers, ok := ing.NginxAnnotations["auth-response-headers"]; ok {
-			b.WriteString("      headersToBackend:\n")
-			for _, h := range strings.Split(headers, ",") {
-				trimmed := strings.TrimSpace(h)
-				if trimmed != "" {
-					fmt.Fprintf(&b, "        - %q\n", trimmed)
-				}
-			}
-		}
-
-		files = append(files, generator.GeneratedFile{
-			RelPath:     fmt.Sprintf("05-policies/%s-%s-security.yaml", ing.Namespace, ing.Name),
-			Content:     b.String(),
-			Description: fmt.Sprintf("Security policy for %s/%s", ing.Namespace, ing.Name),
-			Category:    "policy",
-		})
-	}
-
-	return files
-}
-
-func generateExtAuthBackend(ing scanner.IngressInfo, backendName string, target extAuthTarget) generator.GeneratedFile {
-	var b strings.Builder
-	fmt.Fprintf(&b, `apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: Backend
-metadata:
-  name: %s
-  namespace: %s
-spec:
-  endpoints:
-`, backendName, ing.Namespace)
-	if target.IsIP {
-		fmt.Fprintf(&b, `    - ip:
-        address: %s
-        port: %d
-`, target.Host, target.Port)
-	} else {
-		fmt.Fprintf(&b, `    - fqdn:
-        hostname: %s
-        port: %d
-`, target.Host, target.Port)
-	}
-	return generator.GeneratedFile{
-		RelPath:     fmt.Sprintf("05-policies/%s-%s-ext-auth-backend.yaml", ing.Namespace, ing.Name),
-		Content:     b.String(),
-		Description: fmt.Sprintf("External auth Backend for %s/%s", ing.Namespace, ing.Name),
-		Category:    "policy",
-	}
-}
-
-func normalizeTimeouts(raw string) (reqSeconds int, connectSeconds int) {
-	cleaned := strings.TrimSpace(raw)
-	cleaned = strings.TrimSuffix(cleaned, "s")
-	req, err := strconv.Atoi(cleaned)
-	if err != nil || req <= 0 {
-		req = 60
-	}
-	connect := 5
-	if req < connect {
-		connect = req
-	}
-	return req, connect
-}
-
-type extAuthTarget struct {
-	ServiceName string
-	Namespace   string
-	Host        string
-	IsExternal  bool
-	IsIP        bool
-	IsHTTPS     bool
-	Port        int
-	Path        string
-	Note        string
-}
-
-var commonPublicTLDs = map[string]bool{
-	"com": true, "io": true, "org": true, "net": true, "dev": true,
-	"app": true, "co": true, "uk": true, "de": true, "info": true,
-	"xyz": true, "ai": true, "me": true, "cloud": true,
-}
-
-func parseExtAuthURL(rawURL, defaultNS string) extAuthTarget {
-	target := extAuthTarget{
-		ServiceName: "auth-service",
-		Namespace:   defaultNS,
-		Port:        80,
-		Path:        "/",
-	}
-
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" {
-		target.Note = fmt.Sprintf("# TODO: verify extAuth backendRef for auth-url %q", rawURL)
-		return target
-	}
-
-	if u.Scheme == "https" {
-		target.Port = 443
-		target.IsHTTPS = true
-	}
-	if pStr := u.Port(); pStr != "" {
-		if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 {
-			target.Port = p
-		}
-	}
-
-	if reqURI := u.RequestURI(); reqURI != "" {
-		target.Path = reqURI
-	}
-
-	host := u.Hostname()
-	if net.ParseIP(host) != nil {
-		target.Host = host
-		target.IsExternal = true
-		target.IsIP = true
-		return target
-	}
-
-	parts := strings.Split(host, ".")
-	if strings.HasSuffix(host, ".svc.cluster.local") || (len(parts) >= 3 && parts[2] == "svc") {
-		target.ServiceName = parts[0]
-		target.Namespace = parts[1]
-	} else if len(parts) == 2 && !commonPublicTLDs[parts[1]] {
-		target.ServiceName = parts[0]
-		target.Namespace = parts[1]
-	} else if len(parts) == 1 && host != "" {
-		target.ServiceName = host
-	} else {
-		target.Host = host
-		target.IsExternal = true
-	}
-
-	return target
+	return matchType, matchValue, "", ""
 }
 
 func generateVerifyScript(scan *scanner.ScanResult) generator.GeneratedFile {

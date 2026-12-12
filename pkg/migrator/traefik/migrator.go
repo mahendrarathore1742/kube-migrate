@@ -8,6 +8,7 @@ import (
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
 	"github.com/kube-migrate/kube-migrate/pkg/generator"
+	"github.com/kube-migrate/kube-migrate/pkg/migrator"
 	"github.com/kube-migrate/kube-migrate/pkg/scanner"
 )
 
@@ -27,15 +28,15 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	files = append(files, generateHelmInstall())
 	files = append(files, generateHelmValues())
 
-	plans := buildCanaryPlans(scan.Ingresses)
+	plans := migrator.BuildCanaryPlans(scan.Ingresses)
 
 	// 2. Middlewares and ServersTransports
 	for _, ing := range scan.Ingresses {
 		if len(ing.NginxAnnotations) == 0 {
 			continue
 		}
-		key := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
-		if plans.mergedWeighted[key] {
+		key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
+		if plans.MergedWeighted[key] {
 			// Emit only ServersTransport if the weighted-merged canary needs custom timeouts.
 			if transportDoc := buildServersTransport(ing); transportDoc != "" {
 				files = append(files, generator.GeneratedFile{
@@ -55,8 +56,8 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 
 	// 3. Updated ingresses (or Traefik IngressRoutes when CRD routing/service features are needed)
 	for _, ing := range scan.Ingresses {
-		key := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
-		if plans.mergedWeighted[key] {
+		key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
+		if plans.MergedWeighted[key] {
 			continue
 		}
 		if usesIngressRoute(ing, plans) {
@@ -168,17 +169,6 @@ accessLog:
 	}
 }
 
-func splitTrimCSV(raw string) []string {
-	var out []string
-	for _, part := range strings.Split(raw, ",") {
-		trimmed := strings.TrimSpace(part)
-		if trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
-}
-
 func preservedAnnotations(ing scanner.IngressInfo) []string {
 	var extraKeys []string
 	for k := range ing.Annotations {
@@ -189,115 +179,6 @@ func preservedAnnotations(ing scanner.IngressInfo) []string {
 	}
 	sort.Strings(extraKeys)
 	return extraKeys
-}
-
-type ingressKey struct {
-	Namespace string
-	Name      string
-}
-
-type routeMatchKey struct {
-	Host string
-	Path string
-}
-
-type canaryAttachment struct {
-	Ingress scanner.IngressInfo
-	Path    scanner.PathInfo
-	Weight  int
-}
-
-type canaryPlan struct {
-	mergedWeighted map[ingressKey]bool
-	primaryTargets map[ingressKey]map[routeMatchKey][]canaryAttachment
-	primaryNotes   map[ingressKey][]string
-}
-
-func buildCanaryPlans(ingresses []scanner.IngressInfo) canaryPlan {
-	plan := canaryPlan{
-		mergedWeighted: make(map[ingressKey]bool),
-		primaryTargets: make(map[ingressKey]map[routeMatchKey][]canaryAttachment),
-		primaryNotes:   make(map[ingressKey][]string),
-	}
-
-	for _, canaryIng := range ingresses {
-		if canaryIng.NginxAnnotations["canary"] != "true" {
-			continue
-		}
-
-		hasHeader := strings.TrimSpace(canaryIng.NginxAnnotations["canary-by-header"]) != ""
-		hasCookie := strings.TrimSpace(canaryIng.NginxAnnotations["canary-by-cookie"]) != ""
-		hasHeaderOrCookie := hasHeader || hasCookie
-
-		weight, validWeight := parseNonNegativeInt(canaryIng.NginxAnnotations["canary-weight"])
-		if validWeight && weight > 100 {
-			weight = 100
-		}
-
-		// Pair weighted canaries (either weight-only or header/cookie + positive weight) onto matching primary routes.
-		if !hasHeaderOrCookie || (validWeight && weight > 0) {
-			if !validWeight {
-				weight = 0
-			}
-			cKey := ingressKey{Namespace: canaryIng.Namespace, Name: canaryIng.Name}
-			if primaryKey, attached := attachCanaryToPrimary(canaryIng, weight, ingresses, plan.primaryTargets); attached {
-				if !hasHeaderOrCookie {
-					plan.mergedWeighted[cKey] = true
-				}
-				plan.primaryNotes[primaryKey] = append(plan.primaryNotes[primaryKey],
-					fmt.Sprintf("Merged weighted canary %s/%s (%d%% weight) into matching IngressRoute service(s)", canaryIng.Namespace, canaryIng.Name, weight))
-			}
-		}
-	}
-
-	return plan
-}
-
-func attachCanaryToPrimary(
-	canaryIng scanner.IngressInfo,
-	weight int,
-	ingresses []scanner.IngressInfo,
-	targets map[ingressKey]map[routeMatchKey][]canaryAttachment,
-) (ingressKey, bool) {
-	canaryPaths := make(map[routeMatchKey]scanner.PathInfo)
-	for _, r := range canaryIng.Rules {
-		for _, p := range r.Paths {
-			canaryPaths[routeMatchKey{Host: r.Host, Path: normalizeIngressPath(p.Path)}] = p
-		}
-	}
-	if len(canaryPaths) == 0 {
-		return ingressKey{}, false
-	}
-
-	for _, candidate := range ingresses {
-		if candidate.Namespace != canaryIng.Namespace || candidate.NginxAnnotations["canary"] == "true" {
-			continue
-		}
-		pKey := ingressKey{Namespace: candidate.Namespace, Name: candidate.Name}
-		matched := false
-		for _, r := range candidate.Rules {
-			for _, p := range r.Paths {
-				mk := routeMatchKey{Host: r.Host, Path: normalizeIngressPath(p.Path)}
-				cPath, ok := canaryPaths[mk]
-				if !ok {
-					continue
-				}
-				if targets[pKey] == nil {
-					targets[pKey] = make(map[routeMatchKey][]canaryAttachment)
-				}
-				targets[pKey][mk] = append(targets[pKey][mk], canaryAttachment{
-					Ingress: canaryIng,
-					Path:    cPath,
-					Weight:  weight,
-				})
-				matched = true
-			}
-		}
-		if matched {
-			return pKey, true
-		}
-	}
-	return ingressKey{}, false
 }
 
 func isRegexPath(path string) bool {
@@ -336,7 +217,7 @@ func hasStickyAffinity(ing scanner.IngressInfo) bool {
 	return strings.EqualFold(strings.TrimSpace(ing.NginxAnnotations["affinity"]), "cookie")
 }
 
-func usesIngressRoute(ing scanner.IngressInfo, plan canaryPlan) bool {
+func usesIngressRoute(ing scanner.IngressInfo, plan migrator.CanaryPlan) bool {
 	if usesRegexRouting(ing) || resolveRewritePlan(ing).PerPath || hasServersTransport(ing) || hasStickyAffinity(ing) {
 		return true
 	}
@@ -346,8 +227,8 @@ func usesIngressRoute(ing scanner.IngressInfo, plan canaryPlan) bool {
 	if ing.NginxAnnotations["canary"] == "true" {
 		return true
 	}
-	key := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
-	return len(plan.primaryTargets[key]) > 0
+	key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
+	return len(plan.PrimaryTargets[key]) > 0
 }
 
 func formatMatcherArg(val string) string {
@@ -391,7 +272,7 @@ func traefikMatchRule(host, path, pathType string) string {
 		}
 	}
 
-	p := normalizeIngressPath(path)
+	p := migrator.NormalizeIngressPath(path)
 	switch {
 	case isRegexPath(p):
 		expr := p
@@ -442,7 +323,7 @@ func buildStickyCookieConfig(ing scanner.IngressInfo) *stickyCookieConfig {
 		Path:   strings.TrimSpace(ing.NginxAnnotations["session-cookie-path"]),
 		Secure: strings.EqualFold(strings.TrimSpace(ing.NginxAnnotations["session-cookie-secure"]), "true"),
 	}
-	if maxAge, ok := parseNonNegativeInt(ing.NginxAnnotations["session-cookie-max-age"]); ok {
+	if maxAge, ok := migrator.ParseNonNegativeInt(ing.NginxAnnotations["session-cookie-max-age"]); ok {
 		cfg.MaxAge = &maxAge
 	}
 	sameSite := strings.ToLower(strings.TrimSpace(ing.NginxAnnotations["session-cookie-samesite"]))
@@ -469,9 +350,9 @@ func buildServiceRef(ing scanner.IngressInfo, p scanner.PathInfo, weight *int) t
 	}
 }
 
-func routeMigrationNotes(ing scanner.IngressInfo, plan canaryPlan, standaloneWeightedCanary bool) []string {
+func routeMigrationNotes(ing scanner.IngressInfo, plan migrator.CanaryPlan, standaloneWeightedCanary bool) []string {
 	var notes []string
-	if _, cmRef := parseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"]); cmRef != "" {
+	if _, cmRef := migrator.ParseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"]); cmRef != "" {
 		notes = append(notes, fmt.Sprintf("TODO: proxy-set-headers references ConfigMap %q — copy keys into customRequestHeaders on Middleware %s-headers", cmRef, ing.Name))
 	}
 	if deny, ok := ing.NginxAnnotations["denylist-source-range"]; ok && strings.TrimSpace(deny) != "" {
@@ -486,8 +367,8 @@ func routeMigrationNotes(ing scanner.IngressInfo, plan canaryPlan, standaloneWei
 	if hashBy, ok := ing.NginxAnnotations["upstream-hash-by"]; ok && strings.TrimSpace(hashBy) != "" {
 		notes = append(notes, fmt.Sprintf("TODO: upstream-hash-by %q consistent hashing has no native Traefik equivalent", strings.TrimSpace(hashBy)))
 	}
-	key := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
-	notes = append(notes, plan.primaryNotes[key]...)
+	key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
+	notes = append(notes, plan.PrimaryNotes[key]...)
 	if standaloneWeightedCanary {
 		notes = append(notes, "TODO: no matching primary Ingress found in scan; add primary Service weight alongside canary Service before applying")
 	}
@@ -597,8 +478,8 @@ func writeIngressRouteDoc(b *strings.Builder, name, namespace string, annotation
 	}
 }
 
-func generateIngressRoute(ing scanner.IngressInfo, plan canaryPlan) generator.GeneratedFile {
-	ingKey := ingressKey{Namespace: ing.Namespace, Name: ing.Name}
+func generateIngressRoute(ing scanner.IngressInfo, plan migrator.CanaryPlan) generator.GeneratedFile {
+	ingKey := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
 	rewrites := resolveRewritePlan(ing)
 	nonRedirectMWs := middlewareBaseNames(ing, false)
 	canaryClauses, isCanaryRule := canaryMatchClauses(ing)
@@ -607,7 +488,7 @@ func generateIngressRoute(ing scanner.IngressInfo, plan canaryPlan) generator.Ge
 	var standaloneWeight *int
 	if ing.NginxAnnotations["canary"] == "true" && !isCanaryRule {
 		standaloneWeightedCanary = true
-		w, ok := parseNonNegativeInt(ing.NginxAnnotations["canary-weight"])
+		w, ok := migrator.ParseNonNegativeInt(ing.NginxAnnotations["canary-weight"])
 		if !ok {
 			w = 0
 		}
@@ -636,13 +517,13 @@ func generateIngressRoute(ing scanner.IngressInfo, plan canaryPlan) generator.Ge
 
 			mws := append([]string{}, nonRedirectMWs...)
 			if rewrites.PerPath {
-				if perPathMW, ok := rewrites.ByPath[normalizeIngressPath(p.Path)]; ok {
+				if perPathMW, ok := rewrites.ByPath[migrator.NormalizeIngressPath(p.Path)]; ok {
 					mws = append(mws, perPathMW)
 				}
 			}
 
 			var services []traefikServiceRef
-			attachments := plan.primaryTargets[ingKey][routeMatchKey{Host: rule.Host, Path: normalizeIngressPath(p.Path)}]
+			attachments := plan.PrimaryTargets[ingKey][migrator.RouteMatchKey{Host: rule.Host, Path: migrator.NormalizeIngressPath(p.Path)}]
 			if len(attachments) > 0 {
 				totalCanaryWeight := 0
 				for _, att := range attachments {
@@ -736,7 +617,7 @@ func generateIngressRoute(ing scanner.IngressInfo, plan canaryPlan) generator.Ge
 func generateUpdatedIngress(ing scanner.IngressInfo) generator.GeneratedFile {
 	var b strings.Builder
 
-	for _, note := range routeMigrationNotes(ing, canaryPlan{}, false) {
+	for _, note := range routeMigrationNotes(ing, migrator.CanaryPlan{}, false) {
 		fmt.Fprintf(&b, "# %s\n", note)
 	}
 
