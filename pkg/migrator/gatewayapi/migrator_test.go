@@ -521,3 +521,505 @@ func TestMigrate_ExternalAuthIPBackend(t *testing.T) {
 		t.Errorf("expected SecurityPolicy referencing ip-auth-ext-auth Backend, got:\n%s", securityYAML)
 	}
 }
+
+func assertValidGatewayYAML(t *testing.T, relPath, content string) {
+	t.Helper()
+	if !strings.HasSuffix(relPath, ".yaml") && !strings.HasSuffix(relPath, ".yml") {
+		return
+	}
+	var doc interface{}
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
+		t.Errorf("invalid YAML in %s: %v\n%s", relPath, err, content)
+	}
+}
+
+func TestMigrate_CORSAuthzCircuitBreakerAndConsistentHash(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "prod",
+				Name:      "api",
+				Hosts:     []string{"api.example.com"},
+				NginxAnnotations: map[string]string{
+					"enable-cors":            "true",
+					"cors-allow-origin":      "https://app.example.com, https://admin.example.com",
+					"cors-allow-methods":     "GET, POST, OPTIONS",
+					"cors-allow-headers":     "Authorization, Content-Type",
+					"cors-expose-headers":    "X-Request-Id",
+					"cors-max-age":           "3600",
+					"whitelist-source-range": "10.0.0.0/8, 203.0.113.5",
+					"denylist-source-range":  "192.168.1.5",
+					"limit-connections":      "100",
+					"proxy-connect-timeout":  "10",
+					"upstream-hash-by":       "$http_x_user_id",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "api.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "api-svc", ServicePort: 80}},
+					},
+				},
+			},
+			{
+				Namespace: "prod",
+				Name:      "deny-only",
+				Hosts:     []string{"deny.example.com"},
+				NginxAnnotations: map[string]string{
+					"denylist-source-range": "198.51.100.10",
+					"upstream-hash-by":      "$remote_addr",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "deny.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "deny-svc", ServicePort: 80}},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var apiTraffic, apiSec, denyTraffic, denySec, installSh string
+	for _, f := range files {
+		assertValidGatewayYAML(t, f.RelPath, f.Content)
+		switch f.RelPath {
+		case "01-install-gateway-api-crds/install.sh":
+			installSh = f.Content
+		case "05-policies/prod-api-traffic-policy.yaml":
+			apiTraffic = f.Content
+		case "05-policies/prod-api-security.yaml":
+			apiSec = f.Content
+		case "05-policies/prod-deny-only-traffic-policy.yaml":
+			denyTraffic = f.Content
+		case "05-policies/prod-deny-only-security.yaml":
+			denySec = f.Content
+		}
+	}
+
+	if !strings.Contains(installSh, "standard-install.yaml") {
+		t.Errorf("expected standard-install.yaml when no experimental features used, got:\n%s", installSh)
+	}
+
+	var tp struct {
+		Spec struct {
+			Timeout *struct {
+				TCP *struct {
+					ConnectTimeout string `json:"connectTimeout"`
+				} `json:"tcp"`
+			} `json:"timeout"`
+			CircuitBreaker *struct {
+				MaxConnections      int `json:"maxConnections"`
+				MaxParallelRequests int `json:"maxParallelRequests"`
+			} `json:"circuitBreaker"`
+			LoadBalancer *struct {
+				Type           string `json:"type"`
+				ConsistentHash *struct {
+					Type   string `json:"type"`
+					Header *struct {
+						Name string `json:"name"`
+					} `json:"header"`
+				} `json:"consistentHash"`
+			} `json:"loadBalancer"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(apiTraffic), &tp); err != nil {
+		t.Fatalf("invalid traffic policy YAML: %v\n%s", err, apiTraffic)
+	}
+	if tp.Spec.Timeout == nil || tp.Spec.Timeout.TCP == nil || tp.Spec.Timeout.TCP.ConnectTimeout != "10s" {
+		t.Errorf("unexpected connectTimeout: %+v", tp.Spec.Timeout)
+	}
+	if tp.Spec.CircuitBreaker == nil || tp.Spec.CircuitBreaker.MaxConnections != 100 {
+		t.Errorf("unexpected circuitBreaker: %+v", tp.Spec.CircuitBreaker)
+	}
+	if tp.Spec.LoadBalancer == nil || tp.Spec.LoadBalancer.ConsistentHash == nil ||
+		tp.Spec.LoadBalancer.ConsistentHash.Type != "Header" ||
+		tp.Spec.LoadBalancer.ConsistentHash.Header.Name != "x-user-id" {
+		t.Errorf("unexpected consistentHash loadBalancer: %+v", tp.Spec.LoadBalancer)
+	}
+	if !strings.Contains(denyTraffic, "type: SourceIP") {
+		t.Errorf("expected $remote_addr to map to SourceIP consistentHash:\n%s", denyTraffic)
+	}
+
+	var sp struct {
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+		Spec struct {
+			Cors *struct {
+				AllowOrigins  []string `json:"allowOrigins"`
+				AllowMethods  []string `json:"allowMethods"`
+				AllowHeaders  []string `json:"allowHeaders"`
+				ExposeHeaders []string `json:"exposeHeaders"`
+				MaxAge        string   `json:"maxAge"`
+			} `json:"cors"`
+			Authorization *struct {
+				DefaultAction string `json:"defaultAction"`
+				Rules         []struct {
+					Name      string `json:"name"`
+					Action    string `json:"action"`
+					Principal struct {
+						ClientCIDRs []string `json:"clientCIDRs"`
+					} `json:"principal"`
+				} `json:"rules"`
+			} `json:"authorization"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(apiSec), &sp); err != nil {
+		t.Fatalf("invalid security policy YAML: %v\n%s", err, apiSec)
+	}
+	if sp.Metadata.Name != "api-security" {
+		t.Errorf("expected api-security name when auth-url is absent, got %q", sp.Metadata.Name)
+	}
+	if sp.Spec.Cors == nil || len(sp.Spec.Cors.AllowOrigins) != 2 || sp.Spec.Cors.MaxAge != "3600s" || len(sp.Spec.Cors.ExposeHeaders) != 1 {
+		t.Errorf("unexpected CORS config: %+v", sp.Spec.Cors)
+	}
+	if sp.Spec.Authorization == nil || sp.Spec.Authorization.DefaultAction != "Deny" || len(sp.Spec.Authorization.Rules) != 2 {
+		t.Fatalf("unexpected authorization config: %+v", sp.Spec.Authorization)
+	}
+	if sp.Spec.Authorization.Rules[0].Action != "Deny" || sp.Spec.Authorization.Rules[0].Principal.ClientCIDRs[0] != "192.168.1.5/32" {
+		t.Errorf("expected deny rule first with normalized /32 CIDR: %+v", sp.Spec.Authorization.Rules[0])
+	}
+	if sp.Spec.Authorization.Rules[1].Action != "Allow" || sp.Spec.Authorization.Rules[1].Principal.ClientCIDRs[1] != "203.0.113.5/32" {
+		t.Errorf("expected allow rule second with normalized /32 CIDR: %+v", sp.Spec.Authorization.Rules[1])
+	}
+	if !strings.Contains(denySec, "defaultAction: Allow") || !strings.Contains(denySec, "198.51.100.10/32") {
+		t.Errorf("expected Allow defaultAction for deny-only Ingress:\n%s", denySec)
+	}
+}
+
+func TestMigrate_BackendTLSPolicyForExternalHTTPSAuth(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "auth",
+				Name:      "fqdn-https",
+				NginxAnnotations: map[string]string{
+					"auth-url": "https://idp.example.com/verify",
+				},
+			},
+			{
+				Namespace: "auth",
+				Name:      "ip-https",
+				NginxAnnotations: map[string]string{
+					"auth-url": "https://192.0.2.50:8443/check",
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var tlsPolicyYAML, ipSecurityYAML, installSh string
+	for _, f := range files {
+		assertValidGatewayYAML(t, f.RelPath, f.Content)
+		switch f.RelPath {
+		case "01-install-gateway-api-crds/install.sh":
+			installSh = f.Content
+		case "05-policies/auth-fqdn-https-ext-auth-tls.yaml":
+			tlsPolicyYAML = f.Content
+		case "05-policies/auth-ip-https-ext-auth-tls.yaml":
+			t.Errorf("must not emit BackendTLSPolicy for IP auth endpoint:\n%s", f.Content)
+		case "05-policies/auth-ip-https-security.yaml":
+			ipSecurityYAML = f.Content
+		}
+	}
+
+	if !strings.Contains(installSh, "experimental-install.yaml") {
+		t.Errorf("expected experimental-install.yaml when BackendTLSPolicy is generated:\n%s", installSh)
+	}
+
+	var tlsPolicy struct {
+		APIVersion string `json:"apiVersion"`
+		Kind       string `json:"kind"`
+		Spec       struct {
+			TargetRefs []struct {
+				Group string `json:"group"`
+				Kind  string `json:"kind"`
+				Name  string `json:"name"`
+			} `json:"targetRefs"`
+			Validation struct {
+				Hostname                string `json:"hostname"`
+				WellKnownCACertificates string `json:"wellKnownCACertificates"`
+			} `json:"validation"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(tlsPolicyYAML), &tlsPolicy); err != nil {
+		t.Fatalf("invalid BackendTLSPolicy YAML: %v\n%s", err, tlsPolicyYAML)
+	}
+	if tlsPolicy.APIVersion != "gateway.networking.k8s.io/v1alpha3" || tlsPolicy.Kind != "BackendTLSPolicy" {
+		t.Errorf("unexpected BackendTLSPolicy GVK: %+v", tlsPolicy)
+	}
+	if tlsPolicy.Spec.TargetRefs[0].Kind != "Backend" || tlsPolicy.Spec.TargetRefs[0].Name != "fqdn-https-ext-auth" ||
+		tlsPolicy.Spec.Validation.Hostname != "idp.example.com" || tlsPolicy.Spec.Validation.WellKnownCACertificates != "System" {
+		t.Errorf("unexpected BackendTLSPolicy spec: %+v", tlsPolicy.Spec)
+	}
+	if !strings.Contains(ipSecurityYAML, "requires an FQDN hostname") {
+		t.Errorf("expected IP HTTPS auth warning in security policy:\n%s", ipSecurityYAML)
+	}
+}
+
+func TestMigrate_HTTPRouteHSTSHeadersStickyAndNotes(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "web",
+				Name:      "app",
+				Hosts:     []string{"app.example.com"},
+				NginxAnnotations: map[string]string{
+					"use-regex":               "true",
+					"rewrite-target":          "/$2",
+					"hsts":                    "true",
+					"hsts-max-age":            "31536000",
+					"hsts-include-subdomains": "true",
+					"hsts-preload":            "true",
+					"proxy-set-headers":       "X-Forwarded-Proto: https\nX-Env=prod",
+					"affinity":                "cookie",
+					"session-cookie-name":     "APP_SESS",
+					"session-cookie-max-age":  "1800",
+					"session-cookie-samesite": "Lax",
+					"proxy-body-size":         "25m",
+					"backend-protocol":        "GRPC",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host: "app.example.com",
+						Paths: []scanner.PathInfo{
+							{Path: "/api(/|$)(.*)", PathType: "ImplementationSpecific", ServiceName: "api-svc", ServicePort: 50051},
+						},
+					},
+				},
+			},
+			{
+				Namespace: "web",
+				Name:      "no-hsts",
+				Hosts:     []string{"plain.example.com"},
+				NginxAnnotations: map[string]string{
+					"hsts":              "false",
+					"hsts-max-age":      "31536000",
+					"proxy-set-headers": "web/custom-headers",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "plain.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "plain-svc", ServicePort: 80}},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var installSh, appRouteYAML, noHstsYAML string
+	for _, f := range files {
+		assertValidGatewayYAML(t, f.RelPath, f.Content)
+		switch f.RelPath {
+		case "01-install-gateway-api-crds/install.sh":
+			installSh = f.Content
+		case "04-httproutes/web-app.yaml":
+			appRouteYAML = f.Content
+		case "04-httproutes/web-no-hsts.yaml":
+			noHstsYAML = f.Content
+		}
+	}
+
+	if !strings.Contains(installSh, "experimental-install.yaml") {
+		t.Errorf("expected experimental-install.yaml when sessionPersistence is used:\n%s", installSh)
+	}
+
+	var route struct {
+		Spec struct {
+			Rules []struct {
+				Filters []struct {
+					Type                  string    `json:"type"`
+					URLRewrite            *struct{} `json:"urlRewrite"`
+					RequestHeaderModifier *struct {
+						Set []struct {
+							Name  string `json:"name"`
+							Value string `json:"value"`
+						} `json:"set"`
+					} `json:"requestHeaderModifier"`
+					ResponseHeaderModifier *struct {
+						Set []struct {
+							Name  string `json:"name"`
+							Value string `json:"value"`
+						} `json:"set"`
+					} `json:"responseHeaderModifier"`
+				} `json:"filters"`
+				SessionPersistence *struct {
+					Type            string `json:"type"`
+					SessionName     string `json:"sessionName"`
+					AbsoluteTimeout string `json:"absoluteTimeout"`
+					CookieConfig    *struct {
+						LifetimeType string `json:"lifetimeType"`
+					} `json:"cookieConfig"`
+				} `json:"sessionPersistence"`
+			} `json:"rules"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(appRouteYAML), &route); err != nil {
+		t.Fatalf("invalid HTTPRoute YAML: %v\n%s", err, appRouteYAML)
+	}
+	r := route.Spec.Rules[0]
+	if len(r.Filters) != 3 {
+		t.Fatalf("expected 3 filters (URLRewrite + RequestHeaderModifier + ResponseHeaderModifier), got %d:\n%s", len(r.Filters), appRouteYAML)
+	}
+	if r.Filters[1].RequestHeaderModifier == nil || len(r.Filters[1].RequestHeaderModifier.Set) != 2 {
+		t.Errorf("unexpected RequestHeaderModifier: %+v", r.Filters[1])
+	}
+	if r.Filters[2].ResponseHeaderModifier == nil || r.Filters[2].ResponseHeaderModifier.Set[0].Value != "max-age=31536000; includeSubDomains; preload" {
+		t.Errorf("unexpected HSTS ResponseHeaderModifier: %+v", r.Filters[2])
+	}
+	if r.SessionPersistence == nil || r.SessionPersistence.SessionName != "APP_SESS" || r.SessionPersistence.AbsoluteTimeout != "1800s" || r.SessionPersistence.CookieConfig.LifetimeType != "Permanent" {
+		t.Errorf("unexpected sessionPersistence: %+v", r.SessionPersistence)
+	}
+	for _, want := range []string{"proxy-body-size", "appProtocol: kubernetes.io/h2c", "sameSite"} {
+		if !strings.Contains(appRouteYAML, want) {
+			t.Errorf("expected note containing %q in:\n%s", want, appRouteYAML)
+		}
+	}
+	if strings.Contains(noHstsYAML, "Strict-Transport-Security") {
+		t.Errorf("hsts=false must not emit HSTS header:\n%s", noHstsYAML)
+	}
+	if !strings.Contains(noHstsYAML, "web/custom-headers") {
+		t.Errorf("expected ConfigMap reference TODO in:\n%s", noHstsYAML)
+	}
+}
+
+func TestMigrate_CanaryWeightHeaderCookie(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "prod",
+				Name:      "web",
+				Hosts:     []string{"app.example.com"},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "app.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "web-v1", ServicePort: 80}},
+					},
+				},
+			},
+			{
+				Namespace:        "prod",
+				Name:             "web-canary-weight",
+				Hosts:            []string{"app.example.com"},
+				NginxAnnotations: map[string]string{"canary": "true", "canary-weight": "25"},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "app.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "web-v2", ServicePort: 8080}},
+					},
+				},
+			},
+			{
+				Namespace: "prod",
+				Name:      "web-canary-hdr",
+				Hosts:     []string{"app.example.com"},
+				NginxAnnotations: map[string]string{
+					"canary":           "true",
+					"canary-by-header": "X-Canary",
+					"canary-by-cookie": "beta",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "app.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "web-beta", ServicePort: 80}},
+					},
+				},
+			},
+			{
+				Namespace:        "isolated",
+				Name:             "orphan",
+				Hosts:            []string{"orphan.example.com"},
+				NginxAnnotations: map[string]string{"canary": "true", "canary-weight": "10"},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "orphan.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "orphan-v2", ServicePort: 80}},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var primaryYAML, hdrYAML, orphanYAML string
+	for _, f := range files {
+		assertValidGatewayYAML(t, f.RelPath, f.Content)
+		switch f.RelPath {
+		case "04-httproutes/prod-web-canary-weight.yaml":
+			t.Errorf("weighted-merged canary should not emit duplicate HTTPRoute:\n%s", f.Content)
+		case "04-httproutes/prod-web.yaml":
+			primaryYAML = f.Content
+		case "04-httproutes/prod-web-canary-hdr.yaml":
+			hdrYAML = f.Content
+		case "04-httproutes/isolated-orphan.yaml":
+			orphanYAML = f.Content
+		}
+	}
+
+	var primary struct {
+		Spec struct {
+			Rules []struct {
+				BackendRefs []struct {
+					Name   string `json:"name"`
+					Port   int    `json:"port"`
+					Weight *int   `json:"weight"`
+				} `json:"backendRefs"`
+			} `json:"rules"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(primaryYAML), &primary); err != nil {
+		t.Fatalf("invalid primary HTTPRoute: %v\n%s", err, primaryYAML)
+	}
+	refs := primary.Spec.Rules[0].BackendRefs
+	if len(refs) != 2 || refs[0].Name != "web-v1" || *refs[0].Weight != 75 || refs[1].Name != "web-v2" || *refs[1].Weight != 25 {
+		t.Errorf("unexpected weighted backendRefs: %+v", refs)
+	}
+
+	var hdr struct {
+		Spec struct {
+			Rules []struct {
+				Matches []struct {
+					Headers []struct {
+						Type  string `json:"type"`
+						Name  string `json:"name"`
+						Value string `json:"value"`
+					} `json:"headers"`
+				} `json:"matches"`
+			} `json:"rules"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(hdrYAML), &hdr); err != nil {
+		t.Fatalf("invalid header canary HTTPRoute: %v\n%s", err, hdrYAML)
+	}
+	matches := hdr.Spec.Rules[0].Matches
+	if len(matches) != 2 ||
+		matches[0].Headers[0].Name != "X-Canary" || matches[0].Headers[0].Value != "always" ||
+		matches[1].Headers[0].Type != "RegularExpression" || matches[1].Headers[0].Name != "Cookie" {
+		t.Errorf("unexpected header/cookie OR matches: %+v", matches)
+	}
+
+	if !strings.Contains(orphanYAML, "weight: 10") || !strings.Contains(orphanYAML, "TODO:") {
+		t.Errorf("expected standalone orphan weight + TODO:\n%s", orphanYAML)
+	}
+}
