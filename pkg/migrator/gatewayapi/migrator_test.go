@@ -1086,3 +1086,77 @@ func TestMigrate_EcosystemCertManagerExternalDNSAndConfigMap(t *testing.T) {
 		t.Errorf("expected preserved external-dns annotations on HTTPRoute:\n%s", routeYAML)
 	}
 }
+
+func TestMigrate_SnippetDecompositionGatewayAPI(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "prod",
+				Name:      "snippet-app",
+				Hosts:     []string{"app.example.com"},
+				NginxAnnotations: map[string]string{
+					"configuration-snippet": `
+proxy_set_header X-Edge-Secret s3cr3t;
+add_header X-Frame-Options DENY always;
+proxy_hide_header X-Powered-By;
+proxy_read_timeout 45s;
+if ($remote_addr ~ "^10\.") {
+  return 403;
+}
+`,
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "app.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "app-svc", ServicePort: 80}},
+					},
+				},
+			},
+			{
+				Namespace: "prod",
+				Name:      "snippet-redir",
+				Hosts:     []string{"old.example.com"},
+				NginxAnnotations: map[string]string{
+					"server-snippet": "return 301 https://new.example.com/v2;",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "old.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "legacy-svc", ServicePort: 80}},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var appRoute, appPolicy, redirRoute string
+	for _, f := range files {
+		assertValidGatewayYAML(t, f.RelPath, f.Content)
+		switch f.RelPath {
+		case "04-httproutes/prod-snippet-app.yaml":
+			appRoute = f.Content
+		case "05-policies/prod-snippet-app-traffic-policy.yaml":
+			appPolicy = f.Content
+		case "04-httproutes/prod-snippet-redir.yaml":
+			redirRoute = f.Content
+		}
+	}
+
+	for _, want := range []string{"RequestHeaderModifier", "X-Edge-Secret", "ResponseHeaderModifier", "X-Frame-Options", "remove:", "X-Powered-By", "manual snippet migration required"} {
+		if !strings.Contains(appRoute, want) {
+			t.Errorf("expected %s in Gateway API snippet HTTPRoute:\n%s", want, appRoute)
+		}
+	}
+	if !strings.Contains(appPolicy, "requestTimeout: 45s") {
+		t.Errorf("expected BackendTrafficPolicy timeout from snippet:\n%s", appPolicy)
+	}
+	if !strings.Contains(redirRoute, "RequestRedirect") || !strings.Contains(redirRoute, "hostname: new.example.com") || strings.Contains(redirRoute, "backendRefs:") {
+		t.Errorf("expected RequestRedirect rule without backendRefs for return 301 snippet:\n%s", redirRoute)
+	}
+}

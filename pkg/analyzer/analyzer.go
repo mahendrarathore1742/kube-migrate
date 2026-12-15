@@ -135,6 +135,10 @@ func (a *Analyzer) mapAnnotation(key, value string) AnnotationMapping {
 		}
 	}
 
+	if IsSnippetAnnotation(key) {
+		return a.mapSnippetAnnotation(key, value, entry)
+	}
+
 	return AnnotationMapping{
 		OriginalKey:    key,
 		OriginalValue:  value,

@@ -28,7 +28,7 @@ type rewritePlan struct {
 	Specs   []rewriteSpec
 }
 
-func generateMiddleware(ing scanner.IngressInfo) generator.GeneratedFile {
+func generateMiddleware(ing scanner.IngressInfo, effects migrator.SnippetEffects) generator.GeneratedFile {
 	var docs []string
 
 	appendIf := func(doc string) {
@@ -42,7 +42,7 @@ func generateMiddleware(ing scanner.IngressInfo) generator.GeneratedFile {
 	appendIf(buildInFlightReqMiddleware(ing))
 	appendIf(buildForwardAuthMiddleware(ing))
 	appendIf(buildCORSMiddleware(ing))
-	appendIf(buildHeadersMiddleware(ing))
+	appendIf(buildHeadersMiddleware(ing, effects))
 	appendIf(buildBufferingMiddleware(ing))
 	appendIf(buildErrorsMiddleware(ing))
 
@@ -50,6 +50,10 @@ func generateMiddleware(ing scanner.IngressInfo) generator.GeneratedFile {
 	for _, spec := range rewrites.Specs {
 		appendIf(spec.Doc)
 	}
+	if rewrites.Shared == "" && !rewrites.PerPath {
+		appendIf(buildSnippetRewriteMiddleware(ing, effects))
+	}
+	appendIf(buildSnippetRedirectMiddleware(ing, effects))
 
 	appendIf(buildRedirectMiddleware(ing))
 	appendIf(buildServersTransport(ing))
@@ -210,11 +214,12 @@ spec:
 	return cors.String()
 }
 
-func buildHeadersMiddleware(ing scanner.IngressInfo) string {
+func buildHeadersMiddleware(ing scanner.IngressInfo, effects migrator.SnippetEffects) string {
 	useHSTS := migrator.HSTSEnabled(ing)
-	reqHeaders, configMapRef := migrator.ParseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"])
+	reqHeaders, configMapRef := migrator.MergeRequestHeaders(ing, effects.RequestHeaders)
+	hasRespHeaders := len(effects.ResponseHeaders) > 0 || len(effects.RemoveResponseHeaders) > 0
 
-	if !useHSTS && len(reqHeaders) == 0 {
+	if !useHSTS && len(reqHeaders) == 0 && !hasRespHeaders {
 		return ""
 	}
 
@@ -256,7 +261,60 @@ spec:
 		fmt.Fprintf(&b, "\n    # TODO: copy headers from ConfigMap %q into customRequestHeaders", configMapRef)
 	}
 
+	if hasRespHeaders {
+		mergedResp := make(map[string]string, len(effects.ResponseHeaders)+len(effects.RemoveResponseHeaders))
+		for _, rm := range effects.RemoveResponseHeaders {
+			mergedResp[rm] = ""
+		}
+		for k, v := range effects.ResponseHeaders {
+			mergedResp[k] = v
+		}
+		keys := make([]string, 0, len(mergedResp))
+		for k := range mergedResp {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteString("\n    customResponseHeaders:")
+		for _, k := range keys {
+			fmt.Fprintf(&b, "\n      %q: %q", k, mergedResp[k])
+		}
+	}
+
 	return b.String()
+}
+
+func buildSnippetRedirectMiddleware(ing scanner.IngressInfo, effects migrator.SnippetEffects) string {
+	if effects.Redirect == nil {
+		return ""
+	}
+	permanent := effects.Redirect.StatusCode == 301 || effects.Redirect.StatusCode == 308
+	return fmt.Sprintf(`---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: %s-snippet-redirect
+  namespace: %s
+spec:
+  redirectRegex:
+    regex: "^(.*)$"
+    replacement: %q
+    permanent: %t`, ing.Name, ing.Namespace, effects.Redirect.URL, permanent)
+}
+
+func buildSnippetRewriteMiddleware(ing scanner.IngressInfo, effects migrator.SnippetEffects) string {
+	if effects.Rewrite == nil {
+		return ""
+	}
+	return fmt.Sprintf(`---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: %s-snippet-rewrite
+  namespace: %s
+spec:
+  replacePathRegex:
+    regex: %q
+    replacement: %q`, ing.Name, ing.Namespace, effects.Rewrite.Regex, effects.Rewrite.Replacement)
 }
 
 func buildBufferingMiddleware(ing scanner.IngressInfo) string {
@@ -492,7 +550,7 @@ func hasServersTransport(ing scanner.IngressInfo) bool {
 	return buildServersTransport(ing) != ""
 }
 
-func middlewareBaseNames(ing scanner.IngressInfo, includeRedirect bool) []string {
+func middlewareBaseNames(ing scanner.IngressInfo, effects migrator.SnippetEffects, includeRedirect bool) []string {
 	var names []string
 	if _, ok := ing.NginxAnnotations["limit-rps"]; ok {
 		names = append(names, ing.Name+"-rate-limit")
@@ -509,7 +567,7 @@ func middlewareBaseNames(ing scanner.IngressInfo, includeRedirect bool) []string
 	if ing.NginxAnnotations["enable-cors"] == "true" {
 		names = append(names, ing.Name+"-cors")
 	}
-	if buildHeadersMiddleware(ing) != "" {
+	if buildHeadersMiddleware(ing, effects) != "" {
 		names = append(names, ing.Name+"-headers")
 	}
 	if buildBufferingMiddleware(ing) != "" {
@@ -520,6 +578,11 @@ func middlewareBaseNames(ing scanner.IngressInfo, includeRedirect bool) []string
 	}
 	if plan := resolveRewritePlan(ing); plan.Shared != "" {
 		names = append(names, plan.Shared)
+	} else if !plan.PerPath && buildSnippetRewriteMiddleware(ing, effects) != "" {
+		names = append(names, ing.Name+"-snippet-rewrite")
+	}
+	if buildSnippetRedirectMiddleware(ing, effects) != "" {
+		names = append(names, ing.Name+"-snippet-redirect")
 	}
 	if includeRedirect && (ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true") {
 		names = append(names, ing.Name+"-redirect-https")

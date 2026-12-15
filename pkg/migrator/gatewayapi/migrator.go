@@ -2,9 +2,11 @@ package gatewayapi
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
@@ -45,11 +47,19 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	routeAndPolicyFiles = append(routeAndPolicyFiles, generateGateway(listeners))
 	routeAndPolicyFiles = append(routeAndPolicyFiles, generateReferenceGrants(listeners)...)
 
-	plans := migrator.BuildCanaryPlans(scan.Ingresses)
+	enriched := make([]scanner.IngressInfo, len(scan.Ingresses))
+	effectsByKey := make(map[migrator.IngressKey]migrator.SnippetEffects, len(scan.Ingresses))
+	for i, ing := range scan.Ingresses {
+		eIng, eff := migrator.ExtractIngressSnippets(ing)
+		enriched[i] = eIng
+		effectsByKey[migrator.IngressKey{Namespace: eIng.Namespace, Name: eIng.Name}] = eff
+	}
+
+	plans := migrator.BuildCanaryPlans(enriched)
 
 	// Emit cert-manager Certificate CRDs so TLS issuance continues after leaving NGINX Ingress
 	routeAndPolicyFiles = append(routeAndPolicyFiles, migrator.BuildCertManagerCertificates(
-		scan.Ingresses,
+		enriched,
 		func(ing scanner.IngressInfo) bool {
 			return !plans.MergedWeighted[migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}]
 		},
@@ -58,12 +68,12 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	)...)
 
 	// HTTPRoutes
-	for _, ing := range scan.Ingresses {
+	for _, ing := range enriched {
 		key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
 		if plans.MergedWeighted[key] {
 			continue
 		}
-		routes, expRoutes := generateHTTPRoutes(ing, hostToListener, plans)
+		routes, expRoutes := generateHTTPRoutes(ing, effectsByKey[key], hostToListener, plans)
 		if expRoutes {
 			needsExperimental = true
 		}
@@ -71,7 +81,7 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	}
 
 	// Policies
-	for _, ing := range scan.Ingresses {
+	for _, ing := range enriched {
 		key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
 		if plans.MergedWeighted[key] {
 			continue
@@ -354,7 +364,7 @@ type headerMatchSpec struct {
 	Value string
 }
 
-func generateHTTPRoutes(ing scanner.IngressInfo, hostToListener map[string]string, plan migrator.CanaryPlan) ([]generator.GeneratedFile, bool) {
+func generateHTTPRoutes(ing scanner.IngressInfo, effects migrator.SnippetEffects, hostToListener map[string]string, plan migrator.CanaryPlan) ([]generator.GeneratedFile, bool) {
 	var files []generator.GeneratedFile
 	usesExperimental := false
 
@@ -428,7 +438,7 @@ spec:
 	}
 
 	var b strings.Builder
-	for _, note := range routeMigrationNotes(ing, plan, standaloneWeightedCanary) {
+	for _, note := range routeMigrationNotes(ing, effects, plan, standaloneWeightedCanary) {
 		fmt.Fprintf(&b, "# %s\n", note)
 	}
 
@@ -470,7 +480,8 @@ metadata:
 
 	ingKey := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
 	rewriteTarget, hasRewrite := ing.NginxAnnotations["rewrite-target"]
-	sharedFilterItems := buildSharedHeaderFilters(ing)
+	sharedFilterItems := buildSharedHeaderFilters(ing, effects)
+	snippetRedirectFilter := buildSnippetRedirectFilter(effects.Redirect)
 	sessionBlock, hasSticky := buildSessionPersistenceBlock(ing)
 	if hasSticky {
 		usesExperimental = true
@@ -494,32 +505,37 @@ metadata:
 			if hasRewrite {
 				var rewriteItem string
 				matchType, matchValue, rewriteItem, filterTodo = resolveURLRewrite(matchType, matchValue, rewriteTarget)
-				if rewriteItem != "" {
+				if rewriteItem != "" && snippetRedirectFilter == "" {
 					ruleFilterItems = append(ruleFilterItems, rewriteItem)
 				}
+			}
+			if snippetRedirectFilter != "" {
+				ruleFilterItems = append(ruleFilterItems, snippetRedirectFilter)
 			}
 			ruleFilterItems = append(ruleFilterItems, sharedFilterItems...)
 
 			writeRuleMatches(&b, matchType, matchValue, headerMatchers)
-			b.WriteString("      backendRefs:\n")
+			if snippetRedirectFilter == "" {
+				b.WriteString("      backendRefs:\n")
 
-			attachments := plan.PrimaryTargets[ingKey][migrator.RouteMatchKey{Host: rule.Host, Path: migrator.NormalizeIngressPath(path.Path)}]
-			if len(attachments) > 0 {
-				totalCanary := 0
-				for _, att := range attachments {
-					totalCanary += att.Weight
+				attachments := plan.PrimaryTargets[ingKey][migrator.RouteMatchKey{Host: rule.Host, Path: migrator.NormalizeIngressPath(path.Path)}]
+				if len(attachments) > 0 {
+					totalCanary := 0
+					for _, att := range attachments {
+						totalCanary += att.Weight
+					}
+					primaryWeight := 100 - totalCanary
+					if primaryWeight < 0 {
+						primaryWeight = 0
+					}
+					writeBackendRef(&b, path.ServiceName, path.ServicePort, path.ServicePortName, &primaryWeight)
+					for _, att := range attachments {
+						w := att.Weight
+						writeBackendRef(&b, att.Path.ServiceName, att.Path.ServicePort, att.Path.ServicePortName, &w)
+					}
+				} else {
+					writeBackendRef(&b, path.ServiceName, path.ServicePort, path.ServicePortName, standaloneWeight)
 				}
-				primaryWeight := 100 - totalCanary
-				if primaryWeight < 0 {
-					primaryWeight = 0
-				}
-				writeBackendRef(&b, path.ServiceName, path.ServicePort, path.ServicePortName, &primaryWeight)
-				for _, att := range attachments {
-					w := att.Weight
-					writeBackendRef(&b, att.Path.ServiceName, att.Path.ServicePort, att.Path.ServicePortName, &w)
-				}
-			} else {
-				writeBackendRef(&b, path.ServiceName, path.ServicePort, path.ServicePortName, standaloneWeight)
 			}
 
 			if filterTodo != "" {
@@ -531,7 +547,7 @@ metadata:
 					b.WriteString(item)
 				}
 			}
-			if sessionBlock != "" {
+			if sessionBlock != "" && snippetRedirectFilter == "" {
 				b.WriteString(sessionBlock)
 			}
 		}
@@ -609,10 +625,38 @@ func canaryHeaderMatches(ing scanner.IngressInfo) []headerMatchSpec {
 	return specs
 }
 
-func buildSharedHeaderFilters(ing scanner.IngressInfo) []string {
+func buildSnippetRedirectFilter(redir *analyzer.SnippetRedirect) string {
+	if redir == nil || (redir.StatusCode != 301 && redir.StatusCode != 302) {
+		return ""
+	}
+	u, err := url.Parse(redir.URL)
+	if err != nil {
+		return ""
+	}
+	var fb strings.Builder
+	fb.WriteString("        - type: RequestRedirect\n          requestRedirect:\n")
+	if u.Scheme != "" {
+		fmt.Fprintf(&fb, "            scheme: %s\n", u.Scheme)
+	}
+	if u.Hostname() != "" {
+		fmt.Fprintf(&fb, "            hostname: %s\n", u.Hostname())
+	}
+	if p := u.Port(); p != "" {
+		if portNum, err := strconv.Atoi(p); err == nil && portNum > 0 {
+			fmt.Fprintf(&fb, "            port: %d\n", portNum)
+		}
+	}
+	if u.Path != "" {
+		fmt.Fprintf(&fb, "            path:\n              type: ReplaceFullPath\n              replaceFullPath: %q\n", u.Path)
+	}
+	fmt.Fprintf(&fb, "            statusCode: %d\n", redir.StatusCode)
+	return fb.String()
+}
+
+func buildSharedHeaderFilters(ing scanner.IngressInfo, effects migrator.SnippetEffects) []string {
 	var filters []string
 
-	if reqHeaders, _ := migrator.ParseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"]); len(reqHeaders) > 0 {
+	if reqHeaders, _ := migrator.MergeRequestHeaders(ing, effects.RequestHeaders); len(reqHeaders) > 0 {
 		keys := make([]string, 0, len(reqHeaders))
 		for k := range reqHeaders {
 			keys = append(keys, k)
@@ -627,6 +671,10 @@ func buildSharedHeaderFilters(ing scanner.IngressInfo) []string {
 		filters = append(filters, fb.String())
 	}
 
+	respHeaders := make(map[string]string, len(effects.ResponseHeaders)+1)
+	for k, v := range effects.ResponseHeaders {
+		respHeaders[k] = v
+	}
 	if migrator.HSTSEnabled(ing) {
 		stsSeconds := int64(15724800)
 		if parsed, ok := migrator.ParseHSTSMaxAge(ing.NginxAnnotations["hsts-max-age"]); ok {
@@ -639,12 +687,30 @@ func buildSharedHeaderFilters(ing scanner.IngressInfo) []string {
 		if ing.NginxAnnotations["hsts-preload"] == "true" {
 			hstsVal += "; preload"
 		}
-		filters = append(filters, fmt.Sprintf(`        - type: ResponseHeaderModifier
-          responseHeaderModifier:
-            set:
-              - name: Strict-Transport-Security
-                value: %q
-`, hstsVal))
+		respHeaders["Strict-Transport-Security"] = hstsVal
+	}
+
+	if len(respHeaders) > 0 || len(effects.RemoveResponseHeaders) > 0 {
+		var fb strings.Builder
+		fb.WriteString("        - type: ResponseHeaderModifier\n          responseHeaderModifier:\n")
+		if len(respHeaders) > 0 {
+			keys := make([]string, 0, len(respHeaders))
+			for k := range respHeaders {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			fb.WriteString("            set:\n")
+			for _, k := range keys {
+				fmt.Fprintf(&fb, "              - name: %q\n                value: %q\n", k, respHeaders[k])
+			}
+		}
+		if len(effects.RemoveResponseHeaders) > 0 {
+			fb.WriteString("            remove:\n")
+			for _, h := range effects.RemoveResponseHeaders {
+				fmt.Fprintf(&fb, "              - %q\n", h)
+			}
+		}
+		filters = append(filters, fb.String())
 	}
 
 	return filters
@@ -675,10 +741,19 @@ func buildSessionPersistenceBlock(ing scanner.IngressInfo) (string, bool) {
 	return b.String(), true
 }
 
-func routeMigrationNotes(ing scanner.IngressInfo, plan migrator.CanaryPlan, standaloneWeightedCanary bool) []string {
+func routeMigrationNotes(ing scanner.IngressInfo, effects migrator.SnippetEffects, plan migrator.CanaryPlan, standaloneWeightedCanary bool) []string {
 	var notes []string
-	if _, cmRef := migrator.ParseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"]); cmRef != "" {
+	if _, cmRef := migrator.MergeRequestHeaders(ing, effects.RequestHeaders); cmRef != "" {
 		notes = append(notes, fmt.Sprintf("TODO: proxy-set-headers references ConfigMap %q — copy keys into RequestHeaderModifier filter", cmRef))
+	}
+	if effects.Rewrite != nil {
+		notes = append(notes, fmt.Sprintf("TODO: snippet rewrite %q -> %q requires URLRewrite ReplacePrefixMatch or EnvoyPatchPolicy", effects.Rewrite.Regex, effects.Rewrite.Replacement))
+	}
+	if effects.Redirect != nil && effects.Redirect.StatusCode != 301 && effects.Redirect.StatusCode != 302 {
+		notes = append(notes, fmt.Sprintf("TODO: snippet return %d %q — Gateway API RequestRedirect supports statusCode 301/302", effects.Redirect.StatusCode, effects.Redirect.URL))
+	}
+	if len(effects.UnhandledLines) > 0 {
+		notes = append(notes, fmt.Sprintf("TODO: manual snippet migration required for: %s", strings.Join(effects.UnhandledLines, "; ")))
 	}
 	for _, key := range []string{"proxy-body-size", "client-body-buffer-size"} {
 		if v := strings.TrimSpace(ing.NginxAnnotations[key]); v != "" {
