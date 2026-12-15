@@ -51,7 +51,11 @@ func runAnalyze(_ *cobra.Command) error {
 		return fmt.Errorf("connecting to cluster: %w", err)
 	}
 
-	scanResult, err := s.Scan(namespace)
+	scanResult, err := s.ScanWithOptions(scanner.ScanOptions{
+		Namespace:           namespace,
+		IngressClass:        ingressClass,
+		ControllerNamespace: controllerNamespace,
+	})
 	if err != nil {
 		return fmt.Errorf("scanning cluster: %w", err)
 	}
@@ -78,6 +82,38 @@ func printAnalysisReport(r *analyzer.AnalysisReport) error {
 	fmt.Printf("    Fully compatible:    %d ✅\n", r.Summary.FullyCompatible)
 	fmt.Printf("    Needs workaround:    %d ⚠️\n", r.Summary.NeedsWorkaround)
 	fmt.Printf("    Has unsupported:     %d ❌\n\n", r.Summary.HasUnsupported)
+
+	if len(r.GlobalConfigMappings) > 0 {
+		cmRef := "controller ConfigMap"
+		if r.GlobalConfigMap != nil {
+			cmRef = fmt.Sprintf("%s/%s", r.GlobalConfigMap.Namespace, r.GlobalConfigMap.Name)
+		}
+		fmt.Printf("  Global ConfigMap (%s):\n", cmRef)
+		gw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		if _, err := fmt.Fprintf(gw, "    KEY\tVALUE\tSTATUS\tTARGET RESOURCE\tNOTE\n"); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(gw, "    ───\t─────\t──────\t───────────────\t────\n"); err != nil {
+			return err
+		}
+		for _, m := range r.GlobalConfigMappings {
+			icon := "✅"
+			switch m.Status {
+			case "partial":
+				icon = "⚠️"
+			case "unsupported":
+				icon = "❌"
+			}
+			if _, err := fmt.Fprintf(gw, "    %s %s\t%s\t%s\t%s\t%s\n",
+				icon, m.OriginalKey, m.OriginalValue, m.Status, m.TargetResource, m.Note); err != nil {
+				return err
+			}
+		}
+		if err := gw.Flush(); err != nil {
+			return err
+		}
+		fmt.Println()
+	}
 
 	for _, ir := range r.IngressReports {
 		statusIcon := "✅"

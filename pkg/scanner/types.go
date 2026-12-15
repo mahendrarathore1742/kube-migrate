@@ -2,8 +2,23 @@ package scanner
 
 // ScanResult holds everything discovered during a cluster scan.
 type ScanResult struct {
-	Controller ControllerInfo `json:"controller"`
-	Ingresses  []IngressInfo  `json:"ingresses"`
+	Controller      ControllerInfo       `json:"controller"`
+	GlobalConfigMap *ControllerConfigMap `json:"globalConfigMap,omitempty"`
+	Ingresses       []IngressInfo        `json:"ingresses"`
+}
+
+// ControllerConfigMap holds global key-value settings from the controller ConfigMap.
+type ControllerConfigMap struct {
+	Namespace string            `json:"namespace"`
+	Name      string            `json:"name"`
+	Data      map[string]string `json:"data"`
+}
+
+// ScanOptions customizes cluster scanning filters and controller lookup.
+type ScanOptions struct {
+	Namespace           string
+	IngressClass        string
+	ControllerNamespace string
 }
 
 // ControllerInfo describes the detected ingress controller.

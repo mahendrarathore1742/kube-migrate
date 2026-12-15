@@ -60,6 +60,8 @@ func TestLoadConfig_ValidFile(t *testing.T) {
 	content := `target: traefik
 outputDir: ./custom-out
 namespace: production
+ingressClass: nginx-external
+controllerNamespace: edge-ingress
 ignoreAnnotations:
   - "custom.io/"
 `
@@ -71,7 +73,8 @@ ignoreAnnotations:
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.Target != "traefik" || cfg.OutputDir != "./custom-out" || cfg.Namespace != "production" {
+	if cfg.Target != "traefik" || cfg.OutputDir != "./custom-out" || cfg.Namespace != "production" ||
+		cfg.IngressClass != "nginx-external" || cfg.ControllerNamespace != "edge-ingress" {
 		t.Errorf("unexpected parsed config: %+v", cfg)
 	}
 	if len(cfg.IgnoreAnnotations) != 1 || cfg.IgnoreAnnotations[0] != "custom.io/" {

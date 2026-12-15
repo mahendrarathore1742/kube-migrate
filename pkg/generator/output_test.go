@@ -253,6 +253,27 @@ func TestGenerateMigrationReport(t *testing.T) {
 	}
 }
 
+func TestBuildReportIncludesGlobalConfigMapTable(t *testing.T) {
+	gen := NewOutputGenerator(".")
+	report := &analyzer.AnalysisReport{
+		Target: "traefik",
+		GlobalConfigMappings: []analyzer.AnnotationMapping{
+			{
+				OriginalKey:    "use-forwarded-headers",
+				OriginalValue:  "true",
+				Status:         "supported",
+				TargetResource: "Helm ports.*.forwardedHeaders",
+				Note:           "Map to forwardedHeaders",
+			},
+		},
+	}
+
+	md := gen.buildReport(report)
+	if !contains(md, "Global Controller ConfigMap Settings") || !contains(md, "use-forwarded-headers") {
+		t.Errorf("expected Global ConfigMap section in report markdown:\n%s", md)
+	}
+}
+
 func contains(s, substr string) bool {
 	return len(s) >= len(substr) && searchString(s, substr)
 }

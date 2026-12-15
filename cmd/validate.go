@@ -63,12 +63,14 @@ func runValidate(_ *cobra.Command) error {
 	}
 
 	result := validator.Validate(context.Background(), s, validateTarget, validator.Options{
-		Namespace:      namespace,
-		CompareHTTP:    validateCompare,
-		OldAddress:     validateOldIP,
-		NewAddress:     validateNewIP,
-		InsecureTLS:    validateInsecure,
-		RequestTimeout: validateTimeout,
+		Namespace:           namespace,
+		IngressClass:        ingressClass,
+		ControllerNamespace: controllerNamespace,
+		CompareHTTP:         validateCompare,
+		OldAddress:          validateOldIP,
+		NewAddress:          validateNewIP,
+		InsecureTLS:         validateInsecure,
+		RequestTimeout:      validateTimeout,
 	})
 
 	switch outputFormat {

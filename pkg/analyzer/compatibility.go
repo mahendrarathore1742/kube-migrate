@@ -265,11 +265,41 @@ var traefikMappings = map[string]CompatibilityEntry{
 		Note:           "Map to customRequestHeaders in Headers middleware",
 	},
 
-	// --- Misc ---
+	// --- Misc & Global ConfigMap ---
 	"upstream-hash-by": {
 		Status:         "unsupported",
 		TargetResource: "N/A",
 		Note:           "Consistent hashing not natively supported in Traefik",
+	},
+	"use-forwarded-headers": {
+		Status:         "supported",
+		TargetResource: "Helm ports.*.forwardedHeaders",
+		Note:           "Map to ports.web/websecure.forwardedHeaders.insecure or trustedIPs in Traefik values",
+	},
+	"proxy-real-ip-cidr": {
+		Status:         "supported",
+		TargetResource: "Helm ports.*.forwardedHeaders.trustedIPs",
+		Note:           "Map CIDRs to ports.*.forwardedHeaders.trustedIPs in Traefik values",
+	},
+	"ssl-protocols": {
+		Status:         "supported",
+		TargetResource: "TLSOptions",
+		Note:           "Configure minVersion / cipherSuites via Traefik TLSOptions CRD",
+	},
+	"http-snippet": {
+		Status:         "unsupported",
+		TargetResource: "N/A",
+		Note:           "Global NGINX http-snippet not portable; translate into Traefik Middlewares/entryPoint config",
+	},
+	"default-backend": {
+		Status:         "supported",
+		TargetResource: "Middleware (Errors)",
+		Note:           "Configure fallback error backend service in Traefik Errors middleware",
+	},
+	"enable-underscores-in-headers": {
+		Status:         "partial",
+		TargetResource: "Automatic",
+		Note:           "Traefik preserves underscore headers natively on HTTP/1.1; HTTP/2 rejects invalid header characters",
 	},
 }
 
@@ -531,10 +561,40 @@ var gatewayAPIMappings = map[string]CompatibilityEntry{
 		Note:           "Use RequestHeaderModifier filter in HTTPRoute",
 	},
 
-	// --- Misc ---
+	// --- Misc & Global ConfigMap ---
 	"upstream-hash-by": {
 		Status:         "partial",
 		TargetResource: "BackendTrafficPolicy",
 		Note:           "Use Envoy's ring hash load balancer via BackendTrafficPolicy",
+	},
+	"use-forwarded-headers": {
+		Status:         "supported",
+		TargetResource: "ClientTrafficPolicy (headers)",
+		Note:           "Configure ClientTrafficPolicy.headers.enableEnvoyHeaders / xForwardedClientCert",
+	},
+	"proxy-real-ip-cidr": {
+		Status:         "partial",
+		TargetResource: "ClientTrafficPolicy",
+		Note:           "Configure Envoy ClientTrafficPolicy clientIPDetection for trusted proxy CIDRs",
+	},
+	"ssl-protocols": {
+		Status:         "supported",
+		TargetResource: "ClientTrafficPolicy (tls)",
+		Note:           "Configure TLS minVersion / maxVersion / ciphers in ClientTrafficPolicy",
+	},
+	"http-snippet": {
+		Status:         "unsupported",
+		TargetResource: "N/A",
+		Note:           "Global NGINX http-snippet not portable; use EnvoyExtensionPolicy or EnvoyPatchPolicy",
+	},
+	"default-backend": {
+		Status:         "partial",
+		TargetResource: "HTTPRoute",
+		Note:           "Configure catch-all HTTPRoute rule matching '/' with lower specificity",
+	},
+	"enable-underscores-in-headers": {
+		Status:         "partial",
+		TargetResource: "ClientTrafficPolicy",
+		Note:           "Envoy drops headers with underscores by default unless ClientTrafficPolicy configures headers.withUnderscoresAction",
 	},
 }

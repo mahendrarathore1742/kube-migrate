@@ -74,37 +74,93 @@ func NewScanner(kubeconfigPath, kubecontext string) (*Scanner, error) {
 	}, nil
 }
 
-// Scan enumerates all Ingress resources, detects the controller, and returns results.
+// Scan enumerates Ingress resources (applying config defaults), detects the controller, and returns results.
 func (s *Scanner) Scan(namespace string) (*ScanResult, error) {
+	return s.ScanWithOptions(ScanOptions{
+		Namespace:           namespace,
+		IngressClass:        s.config.IngressClass,
+		ControllerNamespace: s.config.ControllerNamespace,
+	})
+}
+
+// ScanWithOptions enumerates Ingress resources filtered by ScanOptions and detects the controller and ConfigMap.
+func (s *Scanner) ScanWithOptions(opts ScanOptions) (*ScanResult, error) {
 	ctx := context.Background()
 
-	// Detect controller
-	controller, err := s.detectController(ctx)
+	ingressClass := opts.IngressClass
+	if ingressClass == "" {
+		ingressClass = s.config.IngressClass
+	}
+	ctrlNS := opts.ControllerNamespace
+	if ctrlNS == "" {
+		ctrlNS = s.config.ControllerNamespace
+	}
+
+	// Detect controller & optional global ingress-nginx ConfigMap
+	controller, cmArg, err := s.detectControllerWithNamespace(ctx, ctrlNS)
 	if err != nil {
 		controller = ControllerInfo{Type: "unknown", Version: "unknown"}
 	}
+	globalConfigMap := s.detectGlobalConfigMap(ctx, controller, cmArg)
 
 	// List ingresses
-	var ingList *networkingv1.IngressList
-	if namespace != "" {
-		ingList, err = s.clientset.NetworkingV1().Ingresses(namespace).List(ctx, metav1.ListOptions{})
-	} else {
-		ingList, err = s.clientset.NetworkingV1().Ingresses("").List(ctx, metav1.ListOptions{})
-	}
+	ingList, err := s.clientset.NetworkingV1().Ingresses(opts.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing ingresses: %w", err)
 	}
 
+	defaultClass := ""
+	if ingressClass != "" {
+		defaultClass = s.findDefaultIngressClass(ctx)
+	}
+
 	ingresses := make([]IngressInfo, 0, len(ingList.Items))
 	for _, ing := range ingList.Items {
+		if ingressClass != "" && !MatchesIngressClass(ing, ingressClass, defaultClass) {
+			continue
+		}
 		info := convertIngress(ing, s.config.IgnoreAnnotations)
 		ingresses = append(ingresses, info)
 	}
 
 	return &ScanResult{
-		Controller: controller,
-		Ingresses:  ingresses,
+		Controller:      controller,
+		GlobalConfigMap: globalConfigMap,
+		Ingresses:       ingresses,
 	}, nil
+}
+
+// FindDefaultIngressClass inspects NetworkingV1 IngressClasses for the cluster default class.
+func (s *Scanner) FindDefaultIngressClass(ctx context.Context) string {
+	return s.findDefaultIngressClass(ctx)
+}
+
+func (s *Scanner) findDefaultIngressClass(ctx context.Context) string {
+	list, err := s.clientset.NetworkingV1().IngressClasses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return ""
+	}
+	for _, ic := range list.Items {
+		if ic.Annotations["ingressclass.kubernetes.io/is-default-class"] == "true" {
+			return ic.Name
+		}
+	}
+	return ""
+}
+
+// MatchesIngressClass reports whether an Ingress matches targetClass (considering defaultClass when omitted).
+func MatchesIngressClass(ing networkingv1.Ingress, targetClass, defaultClass string) bool {
+	cls := ""
+	if ing.Spec.IngressClassName != nil {
+		cls = *ing.Spec.IngressClassName
+	}
+	if cls == "" {
+		cls = ing.Annotations["kubernetes.io/ingress.class"]
+	}
+	if cls == "" {
+		return defaultClass != "" && defaultClass == targetClass
+	}
+	return cls == targetClass
 }
 
 func convertIngress(ing networkingv1.Ingress, ignorePrefixes []string) IngressInfo {

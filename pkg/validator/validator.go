@@ -47,13 +47,15 @@ type Check struct {
 
 // Options configures migration validation and optional HTTP parity probing.
 type Options struct {
-	Namespace      string
-	CompareHTTP    bool
-	OldAddress     string
-	NewAddress     string
-	InsecureTLS    bool
-	RequestTimeout time.Duration
-	HTTPClientFn   func(targetAddr string, insecure bool, timeout time.Duration) *http.Client
+	Namespace           string
+	IngressClass        string
+	ControllerNamespace string
+	CompareHTTP         bool
+	OldAddress          string
+	NewAddress          string
+	InsecureTLS         bool
+	RequestTimeout      time.Duration
+	HTTPClientFn        func(targetAddr string, insecure bool, timeout time.Duration) *http.Client
 }
 
 // HasFailures reports whether any validation check or HTTP parity probe failed.
@@ -86,10 +88,18 @@ func Validate(ctx context.Context, sc *scanner.Scanner, target string, opts Opti
 	}
 
 	// 1. Controller pods
-	nginxRunning, nginxPodDetail := checkControllerPod(ctx, cs, []controllerQuery{
-		{Namespace: "ingress-nginx", Selector: "app.kubernetes.io/name=ingress-nginx,app.kubernetes.io/component=controller"},
-		{Namespace: "ingress-nginx", Selector: "app=ingress-nginx"},
-	})
+	nginxNSList := []string{"ingress-nginx"}
+	if opts.ControllerNamespace != "" && opts.ControllerNamespace != "ingress-nginx" {
+		nginxNSList = []string{opts.ControllerNamespace, "ingress-nginx"}
+	}
+	var nginxQueries []controllerQuery
+	for _, ns := range nginxNSList {
+		nginxQueries = append(nginxQueries,
+			controllerQuery{Namespace: ns, Selector: "app.kubernetes.io/name=ingress-nginx,app.kubernetes.io/component=controller"},
+			controllerQuery{Namespace: ns, Selector: "app=ingress-nginx"},
+		)
+	}
+	nginxRunning, nginxPodDetail := checkControllerPod(ctx, cs, nginxQueries)
 	result.NginxRunning = nginxRunning
 
 	var targetQueries []controllerQuery
@@ -126,7 +136,7 @@ func Validate(ctx context.Context, sc *scanner.Scanner, target string, opts Opti
 	})
 
 	// 2. LoadBalancer addresses
-	result.NginxAddress, _ = findLoadBalancerAddress(ctx, cs, []string{"ingress-nginx"})
+	result.NginxAddress, _ = findLoadBalancerAddress(ctx, cs, nginxNSList)
 	var lbNS []string
 	if target == "traefik" {
 		lbNS = []string{"traefik-system", "traefik"}
@@ -138,7 +148,7 @@ func Validate(ctx context.Context, sc *scanner.Scanner, target string, opts Opti
 	result.Checks = append(result.Checks, targetLBCheck)
 
 	// 3. Ingress listing & TLS Secrets
-	ingList := listIngresses(ctx, cs, opts.Namespace)
+	ingList := listIngresses(ctx, cs, opts.Namespace, opts.IngressClass, sc)
 	result.Checks = append(result.Checks, checkTLSSecrets(ctx, cs, ingList))
 
 	// 4. Target-specific Kubernetes resources / CRDs
@@ -279,7 +289,7 @@ func checkTargetLoadBalancer(ctx context.Context, cs kubernetes.Interface, targe
 	}
 }
 
-func listIngresses(ctx context.Context, cs kubernetes.Interface, namespace string) []networkingv1.Ingress {
+func listIngresses(ctx context.Context, cs kubernetes.Interface, namespace, ingressClass string, sc *scanner.Scanner) []networkingv1.Ingress {
 	if cs == nil {
 		return nil
 	}
@@ -287,7 +297,20 @@ func listIngresses(ctx context.Context, cs kubernetes.Interface, namespace strin
 	if err != nil {
 		return nil
 	}
-	return ingList.Items
+	if ingressClass == "" {
+		return ingList.Items
+	}
+	defaultClass := ""
+	if sc != nil {
+		defaultClass = sc.FindDefaultIngressClass(ctx)
+	}
+	var filtered []networkingv1.Ingress
+	for _, ing := range ingList.Items {
+		if scanner.MatchesIngressClass(ing, ingressClass, defaultClass) {
+			filtered = append(filtered, ing)
+		}
+	}
+	return filtered
 }
 
 func checkTLSSecrets(ctx context.Context, cs kubernetes.Interface, ingresses []networkingv1.Ingress) Check {

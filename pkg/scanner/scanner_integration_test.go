@@ -415,3 +415,79 @@ func strPtr(s string) *string {
 func pathTypePtr(p networkingv1.PathType) *networkingv1.PathType {
 	return &p
 }
+
+func TestScanDetectsCustomControllerNamespaceConfigMapAndIngressClassFilter(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ingress-nginx-controller",
+				Namespace: "edge-nginx",
+				Labels:    map[string]string{"app.kubernetes.io/name": "ingress-nginx"},
+			},
+			Spec: appsv1.DeploymentSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{
+								Name:  "controller",
+								Image: "registry.k8s.io/ingress-nginx/controller:v1.11.2",
+								Args:  []string{"--configmap=$(POD_NAMESPACE)/custom-nginx-cm"},
+							},
+						},
+					},
+				},
+			},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "custom-nginx-cm", Namespace: "edge-nginx"},
+			Data: map[string]string{
+				"proxy-body-size":       "50m",
+				"use-forwarded-headers": "true",
+			},
+		},
+		&networkingv1.IngressClass{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "nginx-ext",
+				Annotations: map[string]string{"ingressclass.kubernetes.io/is-default-class": "true"},
+			},
+		},
+		&networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{Name: "explicit-match", Namespace: "default"},
+			Spec: networkingv1.IngressSpec{
+				IngressClassName: strPtr("nginx-ext"),
+				Rules:            []networkingv1.IngressRule{{Host: "explicit.example.com"}},
+			},
+		},
+		&networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{Name: "default-class-match", Namespace: "default"},
+			Spec: networkingv1.IngressSpec{
+				Rules: []networkingv1.IngressRule{{Host: "default.example.com"}},
+			},
+		},
+		&networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{Name: "alb-ignored", Namespace: "default"},
+			Spec: networkingv1.IngressSpec{
+				IngressClassName: strPtr("alb"),
+				Rules:            []networkingv1.IngressRule{{Host: "alb.example.com"}},
+			},
+		},
+	)
+
+	s := newScannerForTest(cs)
+	res, err := s.ScanWithOptions(ScanOptions{
+		IngressClass:        "nginx-ext",
+		ControllerNamespace: "edge-nginx",
+	})
+	if err != nil {
+		t.Fatalf("ScanWithOptions failed: %v", err)
+	}
+	if res.Controller.Type != "nginx" || res.Controller.Namespace != "edge-nginx" {
+		t.Errorf("unexpected controller: %+v", res.Controller)
+	}
+	if res.GlobalConfigMap == nil || res.GlobalConfigMap.Name != "custom-nginx-cm" || res.GlobalConfigMap.Data["proxy-body-size"] != "50m" {
+		t.Fatalf("expected custom ConfigMap captured, got %+v", res.GlobalConfigMap)
+	}
+	if len(res.Ingresses) != 2 {
+		t.Fatalf("expected 2 Ingresses matching class nginx-ext (explicit + default class), got %d: %+v", len(res.Ingresses), res.Ingresses)
+	}
+}

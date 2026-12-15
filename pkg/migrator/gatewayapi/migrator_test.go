@@ -1023,3 +1023,66 @@ func TestMigrate_CanaryWeightHeaderCookie(t *testing.T) {
 		t.Errorf("expected standalone orphan weight + TODO:\n%s", orphanYAML)
 	}
 }
+
+func TestMigrate_EcosystemCertManagerExternalDNSAndConfigMap(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		GlobalConfigMap: &scanner.ControllerConfigMap{
+			Namespace: "ingress-nginx",
+			Name:      "ingress-nginx-controller",
+			Data: map[string]string{
+				"use-forwarded-headers": "true",
+				"proxy-body-size":       "50m",
+			},
+		},
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "prod",
+				Name:      "web",
+				Hosts:     []string{"web.example.com"},
+				TLS:       []scanner.TLSInfo{{Hosts: []string{"web.example.com"}, SecretName: "web-tls"}},
+				Annotations: map[string]string{
+					"cert-manager.io/issuer":                    "vault-issuer",
+					"external-dns.alpha.kubernetes.io/hostname": "web.example.com",
+					"external-dns.alpha.kubernetes.io/ttl":      "300",
+					"external-dns.alpha.kubernetes.io/target":   "edge.example.com",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "web.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "web-svc", ServicePort: 80}},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "gateway-api"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var valuesYAML, certYAML, routeYAML string
+	for _, f := range files {
+		assertValidGatewayYAML(t, f.RelPath, f.Content)
+		switch f.RelPath {
+		case "02-install-envoy-gateway/values.yaml":
+			valuesYAML = f.Content
+		case "03-gateway/cert-prod-web-tls.yaml":
+			certYAML = f.Content
+		case "04-httproutes/prod-web.yaml":
+			routeYAML = f.Content
+		}
+	}
+
+	if !strings.Contains(valuesYAML, "use-forwarded-headers=true") || !strings.Contains(valuesYAML, "proxy-body-size=50m") {
+		t.Errorf("expected ConfigMap notes in Envoy Gateway values.yaml:\n%s", valuesYAML)
+	}
+	if !strings.Contains(certYAML, "kind: Certificate") || !strings.Contains(certYAML, "kind: Issuer") || !strings.Contains(certYAML, "vault-issuer") {
+		t.Errorf("expected cert-manager Certificate CRD in 03-gateway/:\n%s", certYAML)
+	}
+	if !strings.Contains(routeYAML, `external-dns.alpha.kubernetes.io/hostname: "web.example.com"`) ||
+		!strings.Contains(routeYAML, `external-dns.alpha.kubernetes.io/ttl: "300"`) {
+		t.Errorf("expected preserved external-dns annotations on HTTPRoute:\n%s", routeYAML)
+	}
+}

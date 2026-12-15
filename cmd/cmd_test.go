@@ -19,6 +19,8 @@ func resetCmdState(t *testing.T) {
 	kubeconfig = ""
 	kubecontext = ""
 	namespace = ""
+	ingressClass = ""
+	controllerNamespace = ""
 	outputFormat = "table"
 	analyzeTarget = ""
 	migrateTarget = ""
@@ -180,5 +182,18 @@ func TestValidateCommandAndStrictMode(t *testing.T) {
 	rootCmd.SetArgs([]string{"--kubeconfig", kc, "validate", "--target", "traefik", "--strict"})
 	if err := rootCmd.Execute(); err == nil {
 		t.Fatal("expected validate --strict to fail when controllers are not running")
+	}
+}
+
+func TestConfigFileIngressClassAndControllerNamespace(t *testing.T) {
+	resetCmdState(t)
+	_, kc := setupMockClusterAndCwd(t, "target: traefik\ningressClass: nginx\ncontrollerNamespace: custom-ctrl\n")
+
+	rootCmd.SetArgs([]string{"--kubeconfig", kc, "scan"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("scan with config failed: %v", err)
+	}
+	if ingressClass != "nginx" || controllerNamespace != "custom-ctrl" {
+		t.Errorf("expected ingressClass=nginx controllerNamespace=custom-ctrl, got %q %q", ingressClass, controllerNamespace)
 	}
 }
