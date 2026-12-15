@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
 	"github.com/kube-migrate/kube-migrate/pkg/generator"
 	"github.com/kube-migrate/kube-migrate/pkg/scanner"
 )
@@ -396,4 +397,106 @@ spec:
 	}
 
 	return files
+}
+
+// SnippetEffects captures decomposed directives from NGINX snippet annotations alongside any remaining manual lines.
+type SnippetEffects struct {
+	RequestHeaders        map[string]string
+	ResponseHeaders       map[string]string
+	RemoveResponseHeaders []string
+	Redirect              *analyzer.SnippetRedirect
+	Rewrite               *analyzer.SnippetRewrite
+	UnhandledLines        []string
+}
+
+// ExtractIngressSnippets parses configuration-snippet, server-snippet, and snippets annotations
+// into a cloned IngressInfo enriched with native annotation equivalents plus SnippetEffects.
+func ExtractIngressSnippets(ing scanner.IngressInfo) (scanner.IngressInfo, SnippetEffects) {
+	effects := SnippetEffects{
+		RequestHeaders:  make(map[string]string),
+		ResponseHeaders: make(map[string]string),
+	}
+
+	snippetKeys := []string{"configuration-snippet", "server-snippet", "snippets"}
+	hasAny := false
+	for _, k := range snippetKeys {
+		if strings.TrimSpace(ing.NginxAnnotations[k]) != "" {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return ing, effects
+	}
+
+	cloned := ing
+	cloned.NginxAnnotations = make(map[string]string, len(ing.NginxAnnotations))
+	for k, v := range ing.NginxAnnotations {
+		cloned.NginxAnnotations[k] = v
+	}
+
+	hideSet := make(map[string]bool)
+	setIfMissing := func(key, val string) {
+		if val == "" {
+			return
+		}
+		if _, exists := cloned.NginxAnnotations[key]; !exists {
+			cloned.NginxAnnotations[key] = val
+		}
+	}
+
+	for _, k := range snippetKeys {
+		raw := cloned.NginxAnnotations[k]
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		parsed := analyzer.ParseSnippet(raw)
+		for hk, hv := range parsed.RequestHeaders {
+			effects.RequestHeaders[hk] = hv
+		}
+		for hk, hv := range parsed.ResponseHeaders {
+			effects.ResponseHeaders[hk] = hv
+		}
+		for _, rh := range parsed.RemoveResponseHeaders {
+			hideSet[rh] = true
+		}
+		setIfMissing("proxy-body-size", parsed.BodySize)
+		setIfMissing("proxy-read-timeout", parsed.ReadTimeout)
+		setIfMissing("proxy-connect-timeout", parsed.ConnectTimeout)
+		setIfMissing("proxy-send-timeout", parsed.SendTimeout)
+		if parsed.RedirectToHTTPS {
+			setIfMissing("ssl-redirect", "true")
+		}
+		if parsed.Redirect != nil && effects.Redirect == nil {
+			effects.Redirect = parsed.Redirect
+		}
+		if parsed.Rewrite != nil && effects.Rewrite == nil {
+			effects.Rewrite = parsed.Rewrite
+		}
+		effects.UnhandledLines = append(effects.UnhandledLines, parsed.UnhandledLines...)
+	}
+
+	for h := range hideSet {
+		effects.RemoveResponseHeaders = append(effects.RemoveResponseHeaders, h)
+	}
+	sort.Strings(effects.RemoveResponseHeaders)
+	return cloned, effects
+}
+
+// MergeRequestHeaders combines inline proxy-set-headers with snippet-extracted static request headers.
+func MergeRequestHeaders(ing scanner.IngressInfo, snippetHeaders map[string]string) (map[string]string, string) {
+	inline, cmRef := ParseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"])
+	if len(snippetHeaders) == 0 {
+		return inline, cmRef
+	}
+	merged := make(map[string]string, len(inline)+len(snippetHeaders))
+	for k, v := range inline {
+		merged[k] = v
+	}
+	for k, v := range snippetHeaders {
+		if _, exists := merged[k]; !exists {
+			merged[k] = v
+		}
+	}
+	return merged, cmRef
 }

@@ -28,10 +28,18 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	files = append(files, generateHelmInstall())
 	files = append(files, generateHelmValues(scan.GlobalConfigMap))
 
-	plans := migrator.BuildCanaryPlans(scan.Ingresses)
+	enriched := make([]scanner.IngressInfo, len(scan.Ingresses))
+	effectsByKey := make(map[migrator.IngressKey]migrator.SnippetEffects, len(scan.Ingresses))
+	for i, ing := range scan.Ingresses {
+		eIng, eff := migrator.ExtractIngressSnippets(ing)
+		enriched[i] = eIng
+		effectsByKey[migrator.IngressKey{Namespace: eIng.Namespace, Name: eIng.Name}] = eff
+	}
+
+	plans := migrator.BuildCanaryPlans(enriched)
 
 	// 2. Middlewares and ServersTransports
-	for _, ing := range scan.Ingresses {
+	for _, ing := range enriched {
 		if len(ing.NginxAnnotations) == 0 {
 			continue
 		}
@@ -48,7 +56,7 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 			}
 			continue
 		}
-		mw := generateMiddleware(ing)
+		mw := generateMiddleware(ing, effectsByKey[key])
 		if mw.Content != "" {
 			files = append(files, mw)
 		}
@@ -56,16 +64,17 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 
 	// 3. Updated ingresses (or Traefik IngressRoutes when CRD routing/service features are needed)
 	var ingressRouteSources []scanner.IngressInfo
-	for _, ing := range scan.Ingresses {
+	for _, ing := range enriched {
 		key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
 		if plans.MergedWeighted[key] {
 			continue
 		}
+		eff := effectsByKey[key]
 		if usesIngressRoute(ing, plans) {
-			files = append(files, generateIngressRoute(ing, plans))
+			files = append(files, generateIngressRoute(ing, eff, plans))
 			ingressRouteSources = append(ingressRouteSources, ing)
 		} else {
-			files = append(files, generateUpdatedIngress(ing))
+			files = append(files, generateUpdatedIngress(ing, eff))
 		}
 	}
 	// Preserve cert-manager certificates for Ingresses migrated to Traefik IngressRoute CRDs.
@@ -369,9 +378,9 @@ func buildServiceRef(ing scanner.IngressInfo, p scanner.PathInfo, weight *int) t
 	}
 }
 
-func routeMigrationNotes(ing scanner.IngressInfo, plan migrator.CanaryPlan, standaloneWeightedCanary bool) []string {
+func routeMigrationNotes(ing scanner.IngressInfo, effects migrator.SnippetEffects, plan migrator.CanaryPlan, standaloneWeightedCanary bool) []string {
 	var notes []string
-	if _, cmRef := migrator.ParseProxySetHeaders(ing.NginxAnnotations["proxy-set-headers"]); cmRef != "" {
+	if _, cmRef := migrator.MergeRequestHeaders(ing, effects.RequestHeaders); cmRef != "" {
 		notes = append(notes, fmt.Sprintf("TODO: proxy-set-headers references ConfigMap %q — copy keys into customRequestHeaders on Middleware %s-headers", cmRef, ing.Name))
 	}
 	if deny, ok := ing.NginxAnnotations["denylist-source-range"]; ok && strings.TrimSpace(deny) != "" {
@@ -385,6 +394,9 @@ func routeMigrationNotes(ing scanner.IngressInfo, plan migrator.CanaryPlan, stan
 	}
 	if hashBy, ok := ing.NginxAnnotations["upstream-hash-by"]; ok && strings.TrimSpace(hashBy) != "" {
 		notes = append(notes, fmt.Sprintf("TODO: upstream-hash-by %q consistent hashing has no native Traefik equivalent", strings.TrimSpace(hashBy)))
+	}
+	if len(effects.UnhandledLines) > 0 {
+		notes = append(notes, fmt.Sprintf("TODO: manual snippet migration required for: %s", strings.Join(effects.UnhandledLines, "; ")))
 	}
 	key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
 	notes = append(notes, plan.PrimaryNotes[key]...)
@@ -497,10 +509,10 @@ func writeIngressRouteDoc(b *strings.Builder, name, namespace string, annotation
 	}
 }
 
-func generateIngressRoute(ing scanner.IngressInfo, plan migrator.CanaryPlan) generator.GeneratedFile {
+func generateIngressRoute(ing scanner.IngressInfo, effects migrator.SnippetEffects, plan migrator.CanaryPlan) generator.GeneratedFile {
 	ingKey := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
 	rewrites := resolveRewritePlan(ing)
-	nonRedirectMWs := middlewareBaseNames(ing, false)
+	nonRedirectMWs := middlewareBaseNames(ing, effects, false)
 	canaryClauses, isCanaryRule := canaryMatchClauses(ing)
 
 	standaloneWeightedCanary := false
@@ -580,7 +592,7 @@ func generateIngressRoute(ing scanner.IngressInfo, plan migrator.CanaryPlan) gen
 	}
 
 	extraKeys := preservedAnnotations(ing)
-	notes := routeMigrationNotes(ing, plan, standaloneWeightedCanary)
+	notes := routeMigrationNotes(ing, effects, plan, standaloneWeightedCanary)
 	sslRedirect := ing.NginxAnnotations["ssl-redirect"] == "true" || ing.NginxAnnotations["force-ssl-redirect"] == "true"
 	hasTLS := len(ing.TLS) > 0
 
@@ -633,10 +645,10 @@ func generateIngressRoute(ing scanner.IngressInfo, plan migrator.CanaryPlan) gen
 	}
 }
 
-func generateUpdatedIngress(ing scanner.IngressInfo) generator.GeneratedFile {
+func generateUpdatedIngress(ing scanner.IngressInfo, effects migrator.SnippetEffects) generator.GeneratedFile {
 	var b strings.Builder
 
-	for _, note := range routeMigrationNotes(ing, migrator.CanaryPlan{}, false) {
+	for _, note := range routeMigrationNotes(ing, effects, migrator.CanaryPlan{}, false) {
 		fmt.Fprintf(&b, "# %s\n", note)
 	}
 
@@ -656,7 +668,7 @@ metadata:
 
 	// Add middleware annotations if any were generated
 	var mwNames []string
-	for _, base := range middlewareBaseNames(ing, true) {
+	for _, base := range middlewareBaseNames(ing, effects, true) {
 		mwNames = append(mwNames, fmt.Sprintf("%s-%s@kubernetescrd", ing.Namespace, base))
 	}
 

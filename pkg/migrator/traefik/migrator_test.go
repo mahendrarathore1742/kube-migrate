@@ -1029,3 +1029,90 @@ func TestMigrate_GlobalConfigMapForwardedHeadersAndCertManagerCertificate(t *tes
 		t.Errorf("expected cert-manager Certificate CRD for IngressRoute TLS secret:\n%s", certYAML)
 	}
 }
+
+func TestMigrate_SnippetDecompositionTraefik(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "prod",
+				Name:      "snippet-app",
+				Hosts:     []string{"app.example.com"},
+				NginxAnnotations: map[string]string{
+					"configuration-snippet": `
+add_header X-Frame-Options DENY always;
+more_set_headers "X-XSS-Protection: 1; mode=block";
+proxy_set_header X-Edge-Secret s3cr3t;
+proxy_hide_header X-Powered-By;
+client_max_body_size 15m;
+proxy_read_timeout 45s;
+rewrite ^/old/(.*)$ /v2/$1 break;
+if ($request_method = PURGE) {
+  return 403;
+}
+`,
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "app.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "app-svc", ServicePort: 80}},
+					},
+				},
+			},
+			{
+				Namespace: "prod",
+				Name:      "snippet-redirect",
+				Hosts:     []string{"old.example.com"},
+				NginxAnnotations: map[string]string{
+					"server-snippet": "return 301 https://new.example.com/v2;",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "old.example.com",
+						Paths: []scanner.PathInfo{{Path: "/", PathType: "Prefix", ServiceName: "legacy-svc", ServicePort: 80}},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "traefik"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var appMW, appIR, redirMW string
+	for _, f := range files {
+		assertAllValidYAMLDocs(t, f.RelPath, f.Content)
+		switch f.RelPath {
+		case "02-middlewares/prod-snippet-app.yaml":
+			appMW = f.Content
+		case "03-ingresses/prod-snippet-app.yaml":
+			appIR = f.Content
+		case "02-middlewares/prod-snippet-redirect.yaml":
+			redirMW = f.Content
+		}
+	}
+
+	for _, want := range []string{
+		"customRequestHeaders:",
+		`"X-Edge-Secret": "s3cr3t"`,
+		"customResponseHeaders:",
+		`"X-Frame-Options": "DENY"`,
+		`"X-Powered-By": ""`,
+		"maxRequestBodyBytes: 15728640",
+		"responseHeaderTimeout: 45s",
+		"replacePathRegex:",
+		`regex: "^/old/(.*)$"`,
+	} {
+		if !strings.Contains(appMW, want) {
+			t.Errorf("expected %s in Traefik snippet middlewares:\n%s", want, appMW)
+		}
+	}
+	if !strings.Contains(appIR, "snippet-app-headers") || !strings.Contains(appIR, "snippet-app-snippet-rewrite") || !strings.Contains(appIR, "manual snippet migration required") {
+		t.Errorf("expected snippet middlewares + manual TODO in IngressRoute:\n%s", appIR)
+	}
+	if !strings.Contains(redirMW, "redirectRegex:") || !strings.Contains(redirMW, `"https://new.example.com/v2"`) || !strings.Contains(redirMW, "permanent: true") {
+		t.Errorf("expected redirectRegex middleware for return 301 snippet:\n%s", redirMW)
+	}
+}
