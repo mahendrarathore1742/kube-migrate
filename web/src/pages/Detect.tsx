@@ -136,9 +136,9 @@ export default function Detect({ onScanComplete, scanResult }: Props) {
               const total = scanResult.ingresses.length;
               const pct = total > 0 ? Math.round((count / total) * 100) : 0;
               const config = {
-                simple:   { color: 'emerald', icon: '✅', glow: 'glow-emerald' },
-                moderate: { color: 'amber',   icon: '⚠️', glow: 'glow-amber' },
-                complex:  { color: 'red',     icon: '❌', glow: 'glow-red' },
+                simple:   { icon: '✅', glow: 'glow-emerald', textClass: 'text-emerald-400', barClass: 'bg-emerald-500' },
+                moderate: { icon: '⚠️', glow: 'glow-amber',   textClass: 'text-amber-400',   barClass: 'bg-amber-500' },
+                complex:  { icon: '❌', glow: 'glow-red',     textClass: 'text-red-400',     barClass: 'bg-red-500' },
               }[level];
               return (
                 <div key={level} className={`rounded-2xl glass p-5 ${config.glow}`}>
@@ -146,10 +146,10 @@ export default function Detect({ onScanComplete, scanResult }: Props) {
                     <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider capitalize">{level}</span>
                     <span className="text-lg">{config.icon}</span>
                   </div>
-                  <p className={`text-3xl font-bold text-${config.color}-400`}>{count}</p>
+                  <p className={`text-3xl font-bold ${config.textClass}`}>{count}</p>
                   <div className="mt-3 h-1.5 rounded-full bg-neutral-900 overflow-hidden">
                     <div
-                      className={`h-full rounded-full bg-${config.color}-500 animate-progress`}
+                      className={`h-full rounded-full ${config.barClass} animate-progress`}
                       style={{ width: `${pct}%` }}
                     />
                   </div>

@@ -20,8 +20,10 @@ const categoryConfig: Record<string, { label: string; icon: string; color: strin
 };
 
 export default function FileViewer({ files }: Props) {
-  const [selectedFile, setSelectedFile] = useState<GeneratedFile | null>(files[0] || null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(files[0]?.relPath ?? null);
   const [copied, setCopied] = useState(false);
+
+  const selectedFile = files.find((f) => f.relPath === selectedPath) ?? files[0] ?? null;
 
   const grouped: Record<string, GeneratedFile[]> = {};
   for (const f of files) {
@@ -30,13 +32,17 @@ export default function FileViewer({ files }: Props) {
     grouped[cat].push(f);
   }
 
+  const rankCategory = (cat: string) => {
+    const idx = categoryOrder.indexOf(cat);
+    return idx === -1 ? categoryOrder.length : idx;
+  };
   const sortedCategories = Object.keys(grouped).sort(
-    (a, b) => categoryOrder.indexOf(a) - categoryOrder.indexOf(b)
+    (a, b) => rankCategory(a) - rankCategory(b)
   );
 
   const handleCopy = () => {
     if (selectedFile) {
-      navigator.clipboard.writeText(selectedFile.content);
+      void navigator.clipboard?.writeText(selectedFile.content);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     }
@@ -65,7 +71,7 @@ export default function FileViewer({ files }: Props) {
                 {grouped[cat].map((f) => (
                   <button
                     key={f.relPath}
-                    onClick={() => setSelectedFile(f)}
+                    onClick={() => setSelectedPath(f.relPath)}
                     className={`w-full text-left px-3 py-2 rounded-lg text-xs font-mono truncate transition-all duration-150 ${
                       selectedFile?.relPath === f.relPath
                         ? 'bg-gradient-to-r from-blue-600/15 to-indigo-600/10 text-blue-300 border-l-2 border-blue-500'

@@ -1,7 +1,7 @@
 BINARY := kube-migrate
 GO := go
 
-.PHONY: all build build-ui build-go test clean run-ui run-scan dev-ui install help tidy lint vet
+.PHONY: all build build-ui build-go test test-ui typecheck-ui check clean run-ui run-scan dev-ui install help tidy lint vet
 
 ## all: Build everything (UI + Go binary)
 all: build
@@ -21,6 +21,17 @@ build-go:
 test:
 	$(GO) test -race -coverprofile=coverage.out ./...
 	@echo "Coverage report: coverage.out"
+
+## typecheck-ui: Typecheck React TypeScript code
+typecheck-ui:
+	cd web && npm run typecheck
+
+## test-ui: Run Vitest frontend unit and component tests
+test-ui:
+	cd web && npm test
+
+## check: Run all lint, typecheck, test, and vet checks
+check: lint vet typecheck-ui test-ui test
 
 ## vet: Run go vet
 vet:
