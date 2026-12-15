@@ -2,7 +2,7 @@
 # Place this in your working directory as .kube-migrate.yaml
 
 # Target controller: "traefik" or "gateway-api"
-# Default: prompts user during migration
+# Default: empty (set via --target)
 target: traefik
 
 # Output directory for generated migration files
@@ -12,6 +12,22 @@ outputDir: ./migration
 # Kubernetes namespace to scan (empty = all namespaces)
 # Default: "" (all namespaces)
 namespace: ""
+
+# Filter Ingresses by ingressClassName or kubernetes.io/ingress.class (empty = all)
+# Default: ""
+ingressClass: ""
+
+# Override namespace inspected for the source ingress-nginx controller & global ConfigMap
+# Default: "" (auto-detect)
+controllerNamespace: ""
+
+# Default local YAML/Helm manifest directory for offline mode (empty = live cluster)
+# Default: ""
+fromDir: ""
+
+# Generate kustomization.yaml files for GitOps (kubectl apply -k / ArgoCD / Flux)
+# Default: false
+kustomize: false
 
 # Annotations to ignore during scan/analysis
 # Any annotation key starting with these prefixes will be skipped

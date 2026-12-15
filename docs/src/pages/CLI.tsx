@@ -5,8 +5,8 @@ export default function CLI() {
     <div className="max-w-3xl">
       <H1>💻 CLI Reference</H1>
       <P>
-        kube-migrate provides a full command-line interface powered by Cobra. All operations
-        available in the Web UI are also accessible via the CLI.
+        kube-migrate provides a full command-line interface powered by Cobra. All core migration
+        steps available in the Web UI are also accessible via the CLI, including offline manifest scanning.
       </P>
 
       <H2 id="global-flags">Global Flags</H2>
@@ -15,20 +15,24 @@ export default function CLI() {
         rows={[
           ['--kubeconfig', '~/.kube/config', 'Path to kubeconfig file'],
           ['--context', '(current)', 'Kubernetes context to use'],
-          ['--namespace', '(all)', 'Target namespace (empty = all namespaces)'],
+          ['-n, --namespace', '(all)', 'Target namespace (empty = all namespaces)'],
+          ['--ingress-class', '(all)', 'Filter Ingresses by ingressClassName or kubernetes.io/ingress.class'],
+          ['--controller-namespace', '(auto)', 'Override namespace inspected for the source ingress controller'],
+          ['--from-dir', '', 'Scan local YAML/Helm manifest directory instead of connecting to a cluster'],
+          ['-f, --file', '', 'Scan local manifest file(s) or "-" for stdin instead of a live cluster'],
           ['--version', '', 'Print version and exit'],
         ]}
       />
 
       <H2 id="scan">kube-migrate scan</H2>
-      <P>Scan the cluster for the ingress controller and all Ingress resources.</P>
+      <P>Scan the cluster (or offline manifests) for the ingress controller, global ConfigMap, and Ingress resources.</P>
       <Code>{`kube-migrate scan [flags]
 
 # Examples
 kube-migrate scan
-kube-migrate scan --namespace production
-kube-migrate scan --output json
-kube-migrate scan --context staging`}</Code>
+kube-migrate scan --namespace production --ingress-class nginx
+kube-migrate scan --from-dir ./examples
+kube-migrate scan -f manifest.yaml --output json`}</Code>
       <Table
         headers={['Flag', 'Default', 'Description']}
         rows={[
@@ -37,12 +41,12 @@ kube-migrate scan --context staging`}</Code>
       />
 
       <H2 id="analyze">kube-migrate analyze</H2>
-      <P>Analyze annotation compatibility for the chosen migration target.</P>
+      <P>Analyze annotation compatibility, global ConfigMap settings, and NGINX snippet directives.</P>
       <Code>{`kube-migrate analyze --target <traefik|gateway-api> [flags]
 
 # Examples
 kube-migrate analyze --target gateway-api
-kube-migrate analyze --target traefik --namespace default -o json`}</Code>
+kube-migrate analyze --from-dir ./examples --target traefik -o json`}</Code>
       <Table
         headers={['Flag', 'Required', 'Description']}
         rows={[
@@ -52,17 +56,41 @@ kube-migrate analyze --target traefik --namespace default -o json`}</Code>
       />
 
       <H2 id="migrate">kube-migrate migrate</H2>
-      <P>Generate migration files for the chosen target.</P>
+      <P>Generate migration files (and optional GitOps Kustomize overlays) for the chosen target.</P>
       <Code>{`kube-migrate migrate --target <traefik|gateway-api> [flags]
 
 # Examples
 kube-migrate migrate --target gateway-api --output-dir output/
-kube-migrate migrate --target traefik --output-dir traefik-migration/`}</Code>
+kube-migrate migrate --target traefik --kustomize --output-dir traefik-migration/
+cat ./examples/11-full-featured.yaml | kube-migrate migrate -f - --target gateway-api`}</Code>
       <Table
         headers={['Flag', 'Required', 'Description']}
         rows={[
           ['--target', 'Yes', 'Migration target: "traefik" or "gateway-api"'],
           ['--output-dir', 'No', 'Output directory for generated files (default: ./migration)'],
+          ['--kustomize', 'No', 'Generate kustomization.yaml files for GitOps (default: false)'],
+        ]}
+      />
+
+      <H2 id="validate">kube-migrate validate</H2>
+      <P>Verify controller readiness, TLS secret validity, target CRD status, and optional HTTP parity.</P>
+      <Code>{`kube-migrate validate --target <traefik|gateway-api> [flags]
+
+# Examples
+kube-migrate validate --target gateway-api
+kube-migrate validate --target gateway-api --compare --strict
+kube-migrate validate --target traefik --compare --old-ip 10.0.0.10 --new-ip 10.0.0.20`}</Code>
+      <Table
+        headers={['Flag', 'Default', 'Description']}
+        rows={[
+          ['--target', '(required)', 'Target controller: "traefik" or "gateway-api"'],
+          ['-o, --output', 'table', 'Output format: "table" or "json"'],
+          ['--compare', 'false', 'Probe every Ingress host/path against both NGINX and the target controller'],
+          ['--old-ip', '', 'Override NGINX address (ip or host:port) for --compare'],
+          ['--new-ip', '', 'Override target controller address (ip or host:port) for --compare'],
+          ['--insecure', 'false', 'Skip TLS certificate verification during HTTP parity probes'],
+          ['--strict', 'false', 'Exit non-zero if any check or HTTP parity probe fails'],
+          ['--timeout', '5s', 'Timeout per HTTP parity probe'],
         ]}
       />
 

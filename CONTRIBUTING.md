@@ -35,14 +35,15 @@ make dev-ui
 
 | Directory | Description |
 |-----------|-------------|
-| `cmd/` | Cobra CLI commands |
-| `pkg/scanner/` | Kubernetes cluster scanning |
-| `pkg/analyzer/` | Annotation compatibility mapping |
-| `pkg/migrator/traefik/` | Traefik migration generation |
-| `pkg/migrator/gatewayapi/` | Gateway API migration generation |
-| `pkg/generator/` | Output file writing |
+| `cmd/` | Cobra CLI commands (`scan`, `analyze`, `migrate`, `validate`, `ui`) |
+| `pkg/scanner/` | Live cluster & offline YAML/Helm manifest scanning + config loading |
+| `pkg/analyzer/` | Annotation compatibility mapping & NGINX snippet decomposition |
+| `pkg/migrator/traefik/` | Traefik Middleware, ServersTransport & IngressRoute generation |
+| `pkg/migrator/gatewayapi/` | Gateway API & Envoy Gateway policy/route generation |
+| `pkg/generator/` | Output file writing, ZIP bundling & Kustomize manifests |
+| `pkg/validator/` | Readiness checks, CRD status inspection & HTTP parity probing |
 | `pkg/server/` | HTTP API server + embedded React UI |
-| `web/` | React frontend (TypeScript + Tailwind) |
+| `web/` | React frontend (TypeScript + Tailwind + Vitest tests) |
 | `examples/` | Sample NGINX Ingress YAML files |
 
 ## Making Changes
@@ -51,7 +52,7 @@ make dev-ui
 2. **Create a branch** from `main`: `git checkout -b feat/my-feature`
 3. **Make your changes** — follow existing code style
 4. **Add tests** — all new logic should have test coverage
-5. **Run tests**: `go test ./...`
+5. **Run tests & checks**: `make check` (runs `golangci-lint`, `go vet`, frontend `typecheck` & Vitest, and `go test -race`)
 6. **Build**: `make build` to verify everything compiles
 7. **Commit** with a descriptive message
 8. **Open a PR** against `main`

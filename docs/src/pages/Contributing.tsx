@@ -34,23 +34,24 @@ go run . ui --port 8080`}</Code>
 
       <H2 id="project-layout">Key Directories</H2>
       <ul className="list-disc list-inside text-slate-400 text-sm space-y-2 mb-4 ml-2">
-        <li><code>cmd/</code> — CLI commands (scan, analyze, migrate, ui)</li>
-        <li><code>pkg/scanner/</code> — Cluster scanning logic</li>
-        <li><code>pkg/analyzer/</code> — Annotation mapping engine</li>
+        <li><code>cmd/</code> — CLI commands (scan, analyze, migrate, validate, ui)</li>
+        <li><code>pkg/scanner/</code> — Live cluster &amp; offline manifest scanning logic</li>
+        <li><code>pkg/analyzer/</code> — Annotation mapping &amp; NGINX snippet decomposition engine</li>
         <li><code>pkg/migrator/traefik/</code> — Traefik file generation</li>
         <li><code>pkg/migrator/gatewayapi/</code> — Gateway API file generation</li>
-        <li><code>pkg/generator/</code> — Output writing and ZIP creation</li>
+        <li><code>pkg/generator/</code> — Output writing, ZIP creation &amp; Kustomize overlays</li>
+        <li><code>pkg/validator/</code> — Readiness checks, CRD status &amp; HTTP parity probing</li>
         <li><code>pkg/server/</code> — HTTP server and API handlers</li>
-        <li><code>web/</code> — React frontend</li>
+        <li><code>web/</code> — React frontend &amp; Vitest suite</li>
         <li><code>docs/</code> — This documentation site</li>
       </ul>
 
       <H2 id="testing">Running Tests</H2>
       <Code>{`# Run all Go tests with race detector
-go test -race ./pkg/...
+go test -race ./...
 
-# Run frontend type checking
-cd web && npm run build`}</Code>
+# Run frontend typecheck & Vitest suite
+cd web && npm run typecheck && npm test`}</Code>
 
       <H2 id="adding-annotations">Adding Annotation Mappings</H2>
       <P>

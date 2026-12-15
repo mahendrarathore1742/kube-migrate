@@ -9,12 +9,15 @@ export default function QuickStart() {
         complete migration workflow from NGINX to your target controller.
       </P>
 
-      <H2 id="step-1">Step 1 — Scan your Cluster</H2>
+      <H2 id="step-1">Step 1 — Scan your Cluster (or Local Manifests)</H2>
       <P>
-        First, detect the current ingress controller and discover all Ingress resources:
+        First, detect the current ingress controller, global ConfigMap, and Ingress resources:
       </P>
-      <Code>{`# Using the CLI
+      <Code>{`# Using the CLI (live cluster)
 kube-migrate scan
+
+# Or offline from local YAML / Helm files
+kube-migrate scan --from-dir ./examples
 
 # Or launch the Web UI
 kube-migrate ui`}</Code>
@@ -36,8 +39,8 @@ kube-migrate analyze --target traefik`}</Code>
       </P>
 
       <H2 id="step-3">Step 3 — Generate Migration Files</H2>
-      <Code>{`# Generate all migration files
-kube-migrate migrate --target gateway-api --output-dir migration-output/`}</Code>
+      <Code>{`# Generate all migration files (add --kustomize for GitOps overlays)
+kube-migrate migrate --target gateway-api --kustomize --output-dir migration-output/`}</Code>
       <P>
         This creates a numbered directory structure with everything you need:
       </P>
@@ -65,7 +68,10 @@ bash migration-output/02-install-*/helm-install.sh
 kubectl apply -f migration-output/04-httproutes/
 kubectl apply -f migration-output/05-policies/
 
-# Verify
+# Verify using CLI readiness, CRD status & HTTP parity checks
+kube-migrate validate --target gateway-api --compare --strict
+
+# Or run generated verify script
 bash migration-output/06-verify.sh`}</Code>
 
       <H3>Cut over DNS</H3>

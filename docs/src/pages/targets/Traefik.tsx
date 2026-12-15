@@ -19,15 +19,16 @@ export default function Traefik() {
       <Table
         headers={['NGINX Concept', 'Traefik Equivalent']}
         rows={[
-          ['Ingress resource', 'IngressRoute CRD'],
+          ['Ingress resource', 'Updated Ingress or IngressRoute CRD (regex, canary, sticky)'],
           ['nginx.ingress.kubernetes.io/ssl-redirect', 'Middleware: redirectScheme'],
           ['nginx.ingress.kubernetes.io/proxy-body-size', 'Middleware: buffering (maxRequestBodyBytes)'],
-          ['nginx.ingress.kubernetes.io/rate-limit-*', 'Middleware: rateLimit'],
+          ['nginx.ingress.kubernetes.io/limit-rps', 'Middleware: rateLimit'],
           ['nginx.ingress.kubernetes.io/cors-*', 'Middleware: headers (CORS fields)'],
-          ['nginx.ingress.kubernetes.io/auth-*', 'Middleware: basicAuth / forwardAuth'],
+          ['nginx.ingress.kubernetes.io/auth-url', 'Middleware: forwardAuth'],
           ['nginx.ingress.kubernetes.io/rewrite-target', 'Middleware: replacePathRegex'],
           ['nginx.ingress.kubernetes.io/whitelist-source-range', 'Middleware: ipAllowList'],
-          ['TLS termination', 'TLS section in IngressRoute'],
+          ['nginx.ingress.kubernetes.io/proxy-*-timeout', 'ServersTransport CRD'],
+          ['TLS termination & cert-manager', 'Ingress/IngressRoute TLS + Certificate CRD'],
         ]}
       />
 

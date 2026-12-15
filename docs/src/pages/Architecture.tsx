@@ -28,31 +28,39 @@ export default function Architecture() {
       <Code>{`kube-migrate/
 ├── main.go                    # Entry point
 ├── cmd/                       # Cobra CLI commands
-│   ├── root.go                # Global flags + version
+│   ├── root.go                # Global flags + config defaults
 │   ├── scan.go                # kube-migrate scan
 │   ├── analyze.go             # kube-migrate analyze
 │   ├── migrate.go             # kube-migrate migrate
+│   ├── validate.go            # kube-migrate validate
 │   └── ui.go                  # kube-migrate ui
 ├── pkg/
-│   ├── scanner/               # Kubernetes cluster scanning
+│   ├── scanner/               # Live & offline cluster scanning
 │   │   ├── scanner.go         # Scan logic (controller + ingresses)
+│   │   ├── offline.go         # Local YAML/JSON/stdin manifest loader
 │   │   ├── types.go           # ScanResult, IngressInfo types
-│   │   ├── controller.go      # Controller detection
-│   │   └── config.go          # Kubeconfig handling
+│   │   ├── controller.go      # Controller & global ConfigMap detection
+│   │   └── config.go          # .kube-migrate.yaml config loading
 │   ├── analyzer/              # Annotation compatibility analysis
-│   │   ├── analyzer.go        # Analysis engine
-│   │   └── compatibility.go   # 50+ annotation mapping tables
+│   │   ├── analyzer.go        # Analysis engine + ConfigMap checks
+│   │   ├── compatibility.go   # 50+ annotation mapping tables
+│   │   └── snippets.go        # NGINX snippet directive decomposition
 │   ├── migrator/
 │   │   ├── types.go           # MigrationFile interface
-│   │   ├── traefik/           # Traefik file generator
-│   │   └── gatewayapi/        # Gateway API file generator
-│   ├── generator/             # Output writing + ZIP
-│   │   └── output.go          # Write, CreateZip, BuildReport
+│   │   ├── helpers.go         # Shared unit/canary/TLS/snippet helpers
+│   │   ├── traefik/           # Traefik v3 Middleware, ServersTransport & IngressRoute
+│   │   └── gatewayapi/        # Gateway, HTTPRoute & Envoy Gateway policies
+│   ├── generator/             # Output writing, ZIP & Kustomize
+│   │   ├── output.go          # Write, CreateZip, BuildReport
+│   │   └── kustomize.go       # Per-directory & root kustomization.yaml builder
+│   ├── validator/             # CRD status & live HTTP parity validation
+│   │   ├── validator.go       # Controller, TLS, CRD & cross-ref checks
+│   │   └── parity.go          # HTTP/HTTPS response parity prober
 │   └── server/                # HTTP API server
 │       ├── server.go          # Handlers + middleware + embedded UI
-│       ├── validate.go        # Migration validation logic
+│       ├── validate.go        # Migration validation adapter
 │       └── guides.go          # Annotation migration guides
-├── web/                       # React frontend (Vite)
+├── web/                       # React frontend (Vite + Vitest)
 │   ├── src/
 │   │   ├── App.tsx            # Main app with sidebar nav
 │   │   ├── pages/             # Detect, Analyze, Migrate, Validate

@@ -25,11 +25,11 @@ export default function GatewayAPI() {
           ['IngressClass', 'GatewayClass + Gateway'],
           ['nginx.ingress.kubernetes.io/ssl-redirect', 'HTTPRoute RequestRedirect filter'],
           ['nginx.ingress.kubernetes.io/proxy-body-size', 'Not natively supported'],
-          ['nginx.ingress.kubernetes.io/rate-limit-*', 'BackendTrafficPolicy (Envoy Gateway)'],
-          ['nginx.ingress.kubernetes.io/cors-*', 'SecurityPolicy (Envoy Gateway)'],
-          ['nginx.ingress.kubernetes.io/auth-*', 'SecurityPolicy with OIDC/BasicAuth'],
+          ['nginx.ingress.kubernetes.io/limit-rps / limit-connections', 'BackendTrafficPolicy (Envoy Gateway)'],
+          ['nginx.ingress.kubernetes.io/cors-*', 'SecurityPolicy cors (Envoy Gateway)'],
+          ['nginx.ingress.kubernetes.io/auth-url', 'SecurityPolicy with extAuth (+ BackendTLSPolicy for HTTPS)'],
           ['nginx.ingress.kubernetes.io/rewrite-target', 'HTTPRoute URLRewrite filter'],
-          ['TLS termination', 'Gateway TLS listener + certificateRefs'],
+          ['TLS termination & cert-manager', 'Gateway TLS listener + Certificate CRD'],
         ]}
       />
 
