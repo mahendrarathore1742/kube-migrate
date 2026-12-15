@@ -61,7 +61,11 @@ func runMigrate(_ *cobra.Command) error {
 		return fmt.Errorf("connecting to cluster: %w", err)
 	}
 
-	scanResult, err := s.Scan(namespace)
+	scanResult, err := s.ScanWithOptions(scanner.ScanOptions{
+		Namespace:           namespace,
+		IngressClass:        ingressClass,
+		ControllerNamespace: controllerNamespace,
+	})
 	if err != nil {
 		return fmt.Errorf("scanning cluster: %w", err)
 	}

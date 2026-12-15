@@ -26,7 +26,7 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 
 	// 1. Install scripts
 	files = append(files, generateHelmInstall())
-	files = append(files, generateHelmValues())
+	files = append(files, generateHelmValues(scan.GlobalConfigMap))
 
 	plans := migrator.BuildCanaryPlans(scan.Ingresses)
 
@@ -55,6 +55,7 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 	}
 
 	// 3. Updated ingresses (or Traefik IngressRoutes when CRD routing/service features are needed)
+	var ingressRouteSources []scanner.IngressInfo
 	for _, ing := range scan.Ingresses {
 		key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
 		if plans.MergedWeighted[key] {
@@ -62,10 +63,13 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 		}
 		if usesIngressRoute(ing, plans) {
 			files = append(files, generateIngressRoute(ing, plans))
+			ingressRouteSources = append(ingressRouteSources, ing)
 		} else {
 			files = append(files, generateUpdatedIngress(ing))
 		}
 	}
+	// Preserve cert-manager certificates for Ingresses migrated to Traefik IngressRoute CRDs.
+	files = append(files, migrator.BuildCertManagerCertificates(ingressRouteSources, nil, "03-ingresses", "ingress")...)
 
 	// 4. Verify script
 	files = append(files, generateVerifyScript(scan))
@@ -111,10 +115,25 @@ echo ""
 	}
 }
 
-func generateHelmValues() generator.GeneratedFile {
+func generateHelmValues(globalCM *scanner.ControllerConfigMap) generator.GeneratedFile {
+	var forwardedBlock string
+	if globalCM != nil && strings.EqualFold(strings.TrimSpace(globalCM.Data["use-forwarded-headers"]), "true") {
+		trusted := migrator.SplitTrimCSV(globalCM.Data["proxy-real-ip-cidr"])
+		if len(trusted) > 0 {
+			var fb strings.Builder
+			fb.WriteString("\n    # Preserved from ingress-nginx ConfigMap (use-forwarded-headers + proxy-real-ip-cidr)\n    forwardedHeaders:\n      trustedIPs:")
+			for _, cidr := range trusted {
+				fmt.Fprintf(&fb, "\n        - %q", cidr)
+			}
+			forwardedBlock = fb.String()
+		} else {
+			forwardedBlock = "\n    # Preserved from ingress-nginx ConfigMap use-forwarded-headers=true (consider restricting via trustedIPs)\n    forwardedHeaders:\n      insecure: true"
+		}
+	}
+
 	return generator.GeneratedFile{
 		RelPath: "01-install-traefik/values.yaml",
-		Content: `# Traefik Helm values — production-ready defaults
+		Content: fmt.Sprintf(`# Traefik Helm values — production-ready defaults
 # Docs: https://doc.traefik.io/traefik/
 
 # Replicas for high availability
@@ -149,12 +168,12 @@ ports:
     port: 8000
     expose:
       default: true
-    exposedPort: 80
+    exposedPort: 80%s
   websecure:
     port: 8443
     expose:
       default: true
-    exposedPort: 443
+    exposedPort: 443%s
     http:
       tls:
         enabled: true
@@ -163,7 +182,7 @@ log:
   level: INFO
 accessLog:
   enabled: true
-`,
+`, forwardedBlock, forwardedBlock),
 		Description: "Traefik Helm values file",
 		Category:    "install",
 	}

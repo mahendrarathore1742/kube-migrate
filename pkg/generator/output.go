@@ -76,6 +76,28 @@ func (g *OutputGenerator) buildReport(report *analyzer.AnalysisReport) string {
 	fmt.Fprintf(&b, "| Needs Workaround ⚠️ | %d |\n", report.Summary.NeedsWorkaround)
 	fmt.Fprintf(&b, "| Has Unsupported ❌ | %d |\n\n", report.Summary.HasUnsupported)
 
+	if len(report.GlobalConfigMappings) > 0 {
+		if report.GlobalConfigMap != nil {
+			fmt.Fprintf(&b, "## Global Controller ConfigMap Settings (`%s/%s`)\n\n", report.GlobalConfigMap.Namespace, report.GlobalConfigMap.Name)
+		} else {
+			b.WriteString("## Global Controller ConfigMap Settings\n\n")
+		}
+		b.WriteString("| Key | Value | Status | Target Resource | Note |\n")
+		b.WriteString("|-----|-------|--------|-----------------|------|\n")
+		for _, m := range report.GlobalConfigMappings {
+			icon := "✅"
+			switch m.Status {
+			case "partial":
+				icon = "⚠️"
+			case "unsupported":
+				icon = "❌"
+			}
+			fmt.Fprintf(&b, "| %s `%s` | `%s` | %s | %s | %s |\n",
+				icon, m.OriginalKey, strings.ReplaceAll(m.OriginalValue, "\n", " "), m.Status, m.TargetResource, m.Note)
+		}
+		b.WriteString("\n")
+	}
+
 	b.WriteString("## Per-Ingress Analysis\n\n")
 
 	for _, ir := range report.IngressReports {

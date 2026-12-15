@@ -2,10 +2,12 @@ package migrator
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kube-migrate/kube-migrate/pkg/generator"
 	"github.com/kube-migrate/kube-migrate/pkg/scanner"
 )
 
@@ -291,4 +293,107 @@ func NormalizeIngressPath(path string) string {
 		return "/"
 	}
 	return path
+}
+
+// ExternalDNSAnnotations returns sorted external-dns.alpha.kubernetes.io/* annotation keys on ing.
+func ExternalDNSAnnotations(ing scanner.IngressInfo) []string {
+	var keys []string
+	for k := range ing.Annotations {
+		if strings.HasPrefix(k, "external-dns.alpha.kubernetes.io/") {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// BuildCertManagerCertificates emits cert-manager.io/v1 Certificate CRDs for matching Ingresses that use
+// cert-manager.io/cluster-issuer or cert-manager.io/issuer alongside TLS configuration.
+func BuildCertManagerCertificates(
+	ingresses []scanner.IngressInfo,
+	include func(scanner.IngressInfo) bool,
+	relDir string,
+	category string,
+) []generator.GeneratedFile {
+	type certKey struct {
+		ns     string
+		secret string
+	}
+	seen := make(map[certKey]bool)
+	var files []generator.GeneratedFile
+
+	for _, ing := range ingresses {
+		if include != nil && !include(ing) {
+			continue
+		}
+		if len(ing.TLS) == 0 {
+			continue
+		}
+
+		clusterIssuer := strings.TrimSpace(ing.Annotations["cert-manager.io/cluster-issuer"])
+		issuer := strings.TrimSpace(ing.Annotations["cert-manager.io/issuer"])
+		if clusterIssuer == "" && issuer == "" {
+			continue
+		}
+
+		issuerKind := "ClusterIssuer"
+		issuerName := clusterIssuer
+		if issuerName == "" {
+			issuerKind = "Issuer"
+			issuerName = issuer
+		}
+
+		for _, tls := range ing.TLS {
+			if tls.SecretName == "" {
+				continue
+			}
+			ck := certKey{ns: ing.Namespace, secret: tls.SecretName}
+			if seen[ck] {
+				continue
+			}
+			seen[ck] = true
+
+			dnsNames := tls.Hosts
+			if len(dnsNames) == 0 {
+				dnsNames = ing.Hosts
+			}
+			commonName := strings.TrimSpace(ing.Annotations["cert-manager.io/common-name"])
+
+			var b strings.Builder
+			fmt.Fprintf(&b, `# NOTE: Remove cert-manager.io/* annotations from legacy NGINX Ingress %s/%s once cutover completes.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  secretName: %s
+  issuerRef:
+    name: %s
+    kind: %s
+    group: cert-manager.io
+`, ing.Namespace, ing.Name, tls.SecretName, ing.Namespace, tls.SecretName, issuerName, issuerKind)
+
+			if commonName != "" {
+				fmt.Fprintf(&b, "  commonName: %q\n", commonName)
+			}
+			if len(dnsNames) > 0 {
+				b.WriteString("  dnsNames:\n")
+				for _, h := range dnsNames {
+					fmt.Fprintf(&b, "    - %q\n", h)
+				}
+			} else if commonName == "" {
+				b.WriteString("  # TODO: populate dnsNames before applying\n  dnsNames: []\n")
+			}
+
+			files = append(files, generator.GeneratedFile{
+				RelPath:     fmt.Sprintf("%s/cert-%s-%s.yaml", relDir, ing.Namespace, tls.SecretName),
+				Content:     b.String(),
+				Description: fmt.Sprintf("cert-manager Certificate for %s/%s (Secret %s)", ing.Namespace, ing.Name, tls.SecretName),
+				Category:    category,
+			})
+		}
+	}
+
+	return files
 }

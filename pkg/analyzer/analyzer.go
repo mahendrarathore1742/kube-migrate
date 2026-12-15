@@ -1,12 +1,18 @@
 package analyzer
 
-import "github.com/kube-migrate/kube-migrate/pkg/scanner"
+import (
+	"sort"
+
+	"github.com/kube-migrate/kube-migrate/pkg/scanner"
+)
 
 // AnalysisReport is the full compatibility analysis for all ingresses.
 type AnalysisReport struct {
-	Target         string          `json:"target"`
-	IngressReports []IngressReport `json:"ingressReports"`
-	Summary        Summary         `json:"summary"`
+	Target               string                       `json:"target"`
+	GlobalConfigMap      *scanner.ControllerConfigMap `json:"globalConfigMap,omitempty"`
+	GlobalConfigMappings []AnnotationMapping          `json:"globalConfigMappings,omitempty"`
+	IngressReports       []IngressReport              `json:"ingressReports"`
+	Summary              Summary                      `json:"summary"`
 }
 
 // IngressReport is the per-ingress annotation analysis.
@@ -59,8 +65,20 @@ func NewAnalyzer(target string) *Analyzer {
 // Analyze runs compatibility analysis on scan results.
 func (a *Analyzer) Analyze(scan *scanner.ScanResult) *AnalysisReport {
 	report := &AnalysisReport{
-		Target:         a.target,
-		IngressReports: []IngressReport{},
+		Target:          a.target,
+		GlobalConfigMap: scan.GlobalConfigMap,
+		IngressReports:  []IngressReport{},
+	}
+
+	if scan.GlobalConfigMap != nil && len(scan.GlobalConfigMap.Data) > 0 {
+		keys := make([]string, 0, len(scan.GlobalConfigMap.Data))
+		for k := range scan.GlobalConfigMap.Data {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			report.GlobalConfigMappings = append(report.GlobalConfigMappings, a.mapAnnotation(k, scan.GlobalConfigMap.Data[k]))
+		}
 	}
 
 	for _, ing := range scan.Ingresses {

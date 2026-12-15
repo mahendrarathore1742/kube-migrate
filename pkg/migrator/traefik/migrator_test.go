@@ -972,3 +972,60 @@ func TestMigrate_ConfigMapHeadersAndUnsupportedNotes(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrate_GlobalConfigMapForwardedHeadersAndCertManagerCertificate(t *testing.T) {
+	m := NewMigrator()
+	scan := &scanner.ScanResult{
+		GlobalConfigMap: &scanner.ControllerConfigMap{
+			Namespace: "ingress-nginx",
+			Name:      "ingress-nginx-controller",
+			Data: map[string]string{
+				"use-forwarded-headers": "true",
+				"proxy-real-ip-cidr":    "10.0.0.0/8, 192.168.0.0/16",
+			},
+		},
+		Ingresses: []scanner.IngressInfo{
+			{
+				Namespace: "prod",
+				Name:      "regex-tls",
+				Hosts:     []string{"secure.example.com"},
+				TLS:       []scanner.TLSInfo{{Hosts: []string{"secure.example.com"}, SecretName: "secure-tls"}},
+				Annotations: map[string]string{
+					"cert-manager.io/cluster-issuer": "letsencrypt-prod",
+				},
+				NginxAnnotations: map[string]string{
+					"use-regex": "true",
+				},
+				Rules: []scanner.RuleInfo{
+					{
+						Host:  "secure.example.com",
+						Paths: []scanner.PathInfo{{Path: "/v1/(.*)", ServiceName: "app-svc", ServicePort: 80}},
+					},
+				},
+			},
+		},
+	}
+
+	files, err := m.Migrate(scan, &analyzer.AnalysisReport{Target: "traefik"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var valuesYAML, certYAML string
+	for _, f := range files {
+		assertAllValidYAMLDocs(t, f.RelPath, f.Content)
+		if f.RelPath == "01-install-traefik/values.yaml" {
+			valuesYAML = f.Content
+		}
+		if f.RelPath == "03-ingresses/cert-prod-secure-tls.yaml" {
+			certYAML = f.Content
+		}
+	}
+
+	if !strings.Contains(valuesYAML, "forwardedHeaders:") || !strings.Contains(valuesYAML, `"10.0.0.0/8"`) {
+		t.Errorf("expected trustedIPs forwardedHeaders in Traefik values.yaml:\n%s", valuesYAML)
+	}
+	if !strings.Contains(certYAML, "kind: Certificate") || !strings.Contains(certYAML, "kind: ClusterIssuer") || !strings.Contains(certYAML, "letsencrypt-prod") {
+		t.Errorf("expected cert-manager Certificate CRD for IngressRoute TLS secret:\n%s", certYAML)
+	}
+}

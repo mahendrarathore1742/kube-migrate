@@ -34,7 +34,11 @@ func runScan(_ *cobra.Command) error {
 		return fmt.Errorf("connecting to cluster: %w", err)
 	}
 
-	result, err := s.Scan(namespace)
+	result, err := s.ScanWithOptions(scanner.ScanOptions{
+		Namespace:           namespace,
+		IngressClass:        ingressClass,
+		ControllerNamespace: controllerNamespace,
+	})
 	if err != nil {
 		return fmt.Errorf("scanning cluster: %w", err)
 	}
@@ -55,7 +59,11 @@ func printScanResult(r *scanner.ScanResult) error {
 
 	fmt.Printf("  Controller: %s\n", r.Controller.Type)
 	fmt.Printf("  Version:    %s\n", r.Controller.Version)
-	fmt.Printf("  Namespace:  %s\n\n", r.Controller.Namespace)
+	fmt.Printf("  Namespace:  %s\n", r.Controller.Namespace)
+	if r.GlobalConfigMap != nil {
+		fmt.Printf("  ConfigMap:  %s/%s (%d global setting(s))\n", r.GlobalConfigMap.Namespace, r.GlobalConfigMap.Name, len(r.GlobalConfigMap.Data))
+	}
+	fmt.Println()
 
 	fmt.Printf("  Found %d ingress(es)\n\n", len(r.Ingresses))
 

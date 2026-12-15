@@ -11,10 +11,12 @@ const configFileName = ".kube-migrate.yaml"
 
 // Config holds user overrides loaded from .kube-migrate.yaml.
 type Config struct {
-	Target            string   `yaml:"target" json:"target"`
-	OutputDir         string   `yaml:"outputDir" json:"outputDir"`
-	Namespace         string   `yaml:"namespace" json:"namespace"`
-	IgnoreAnnotations []string `yaml:"ignoreAnnotations" json:"ignoreAnnotations"`
+	Target              string   `yaml:"target" json:"target"`
+	OutputDir           string   `yaml:"outputDir" json:"outputDir"`
+	Namespace           string   `yaml:"namespace" json:"namespace"`
+	IngressClass        string   `yaml:"ingressClass" json:"ingressClass"`
+	ControllerNamespace string   `yaml:"controllerNamespace" json:"controllerNamespace"`
+	IgnoreAnnotations   []string `yaml:"ignoreAnnotations" json:"ignoreAnnotations"`
 }
 
 // Validate checks the config for valid values.

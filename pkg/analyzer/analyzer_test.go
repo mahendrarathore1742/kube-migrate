@@ -191,3 +191,36 @@ func TestCompatibilityMappingsComplete(t *testing.T) {
 		}
 	}
 }
+
+func TestAnalyze_GlobalConfigMapMappings(t *testing.T) {
+	a := NewAnalyzer("traefik")
+	scan := &scanner.ScanResult{
+		GlobalConfigMap: &scanner.ControllerConfigMap{
+			Namespace: "ingress-nginx",
+			Name:      "ingress-nginx-controller",
+			Data: map[string]string{
+				"use-forwarded-headers": "true",
+				"http-snippet":          "proxy_cache_path /tmp/cache;",
+				"proxy-body-size":       "20m",
+			},
+		},
+		Ingresses: []scanner.IngressInfo{},
+	}
+
+	report := a.Analyze(scan)
+	if len(report.GlobalConfigMappings) != 3 {
+		t.Fatalf("expected 3 global ConfigMap mappings, got %d", len(report.GlobalConfigMappings))
+	}
+	if report.Summary.Total != 0 {
+		t.Errorf("global ConfigMap must not inflate per-ingress Total summary, got %d", report.Summary.Total)
+	}
+	foundHTTP := false
+	for _, m := range report.GlobalConfigMappings {
+		if m.OriginalKey == "http-snippet" && m.Status == "unsupported" {
+			foundHTTP = true
+		}
+	}
+	if !foundHTTP {
+		t.Errorf("expected unsupported mapping for http-snippet, got %+v", report.GlobalConfigMappings)
+	}
+}

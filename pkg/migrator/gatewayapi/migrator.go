@@ -47,6 +47,16 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 
 	plans := migrator.BuildCanaryPlans(scan.Ingresses)
 
+	// Emit cert-manager Certificate CRDs so TLS issuance continues after leaving NGINX Ingress
+	routeAndPolicyFiles = append(routeAndPolicyFiles, migrator.BuildCertManagerCertificates(
+		scan.Ingresses,
+		func(ing scanner.IngressInfo) bool {
+			return !plans.MergedWeighted[migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}]
+		},
+		"03-gateway",
+		"gateway",
+	)...)
+
 	// HTTPRoutes
 	for _, ing := range scan.Ingresses {
 		key := migrator.IngressKey{Namespace: ing.Namespace, Name: ing.Name}
@@ -80,7 +90,7 @@ func (m *Migrator) Migrate(scan *scanner.ScanResult, report *analyzer.AnalysisRe
 
 	// 2. Envoy Gateway install
 	files = append(files, generateEnvoyGatewayInstall())
-	files = append(files, generateEnvoyGatewayValues())
+	files = append(files, generateEnvoyGatewayValues(scan.GlobalConfigMap))
 
 	// 3-5. Gateway, HTTPRoutes, and Policies
 	files = append(files, routeAndPolicyFiles...)
@@ -156,10 +166,23 @@ kubectl get pods -n envoy-gateway-system
 	}
 }
 
-func generateEnvoyGatewayValues() generator.GeneratedFile {
+func generateEnvoyGatewayValues(globalCM *scanner.ControllerConfigMap) generator.GeneratedFile {
+	var notes strings.Builder
+	if globalCM != nil && len(globalCM.Data) > 0 {
+		notes.WriteString("# Global ingress-nginx ConfigMap settings detected (" + globalCM.Namespace + "/" + globalCM.Name + "):\n")
+		if strings.EqualFold(strings.TrimSpace(globalCM.Data["use-forwarded-headers"]), "true") {
+			notes.WriteString("#   - use-forwarded-headers=true: verify ClientTrafficPolicy.headers / proxyProtocol for trusted proxies\n")
+		}
+		if bodySize := strings.TrimSpace(globalCM.Data["proxy-body-size"]); bodySize != "" {
+			notes.WriteString("#   - proxy-body-size=" + bodySize + ": verify EnvoyPatchPolicy or ClientTrafficPolicy.connection.bufferLimit\n")
+		}
+		if sslProto := strings.TrimSpace(globalCM.Data["ssl-protocols"]); sslProto != "" {
+			notes.WriteString("#   - ssl-protocols=" + sslProto + ": configure ClientTrafficPolicy.tls minVersion/ciphers if non-default\n")
+		}
+	}
 	return generator.GeneratedFile{
 		RelPath: "02-install-envoy-gateway/values.yaml",
-		Content: `# Envoy Gateway Helm values
+		Content: notes.String() + `# Envoy Gateway Helm values
 config:
   envoyGateway:
     extensionApis:
@@ -414,9 +437,16 @@ kind: HTTPRoute
 metadata:
   name: %s
   namespace: %s
-spec:
-  parentRefs:
 `, ing.Name, ing.Namespace)
+
+	if dnsKeys := migrator.ExternalDNSAnnotations(ing); len(dnsKeys) > 0 {
+		b.WriteString("  annotations:\n")
+		for _, k := range dnsKeys {
+			fmt.Fprintf(&b, "    %s: %q\n", k, ing.Annotations[k])
+		}
+	}
+
+	b.WriteString("spec:\n  parentRefs:\n")
 
 	if len(matchedListeners) > 0 {
 		for _, sec := range matchedListeners {

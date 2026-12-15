@@ -9,10 +9,12 @@ import (
 )
 
 var (
-	kubeconfig   string
-	kubecontext  string
-	namespace    string
-	outputFormat string
+	kubeconfig          string
+	kubecontext         string
+	namespace           string
+	ingressClass        string
+	controllerNamespace string
+	outputFormat        string
 )
 
 // Version is set at build time via -ldflags.
@@ -54,6 +56,12 @@ func applyConfigDefaults(cmd *cobra.Command) error {
 	if !cmd.Flags().Changed("namespace") && cfg.Namespace != "" {
 		namespace = cfg.Namespace
 	}
+	if !cmd.Flags().Changed("ingress-class") && cfg.IngressClass != "" {
+		ingressClass = cfg.IngressClass
+	}
+	if !cmd.Flags().Changed("controller-namespace") && cfg.ControllerNamespace != "" {
+		controllerNamespace = cfg.ControllerNamespace
+	}
 	if f := cmd.Flags().Lookup("target"); f != nil && !f.Changed && cfg.Target != "" {
 		if err := f.Value.Set(cfg.Target); err != nil {
 			return err
@@ -78,4 +86,6 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file (default: $KUBECONFIG or ~/.kube/config)")
 	rootCmd.PersistentFlags().StringVar(&kubecontext, "context", "", "Kubernetes context to use")
 	rootCmd.PersistentFlags().StringVarP(&namespace, "namespace", "n", "", "Namespace to scan (default: all namespaces)")
+	rootCmd.PersistentFlags().StringVar(&ingressClass, "ingress-class", "", "Filter Ingresses by ingressClassName or kubernetes.io/ingress.class (default: all)")
+	rootCmd.PersistentFlags().StringVar(&controllerNamespace, "controller-namespace", "", "Override namespace to inspect for source ingress controller (default: auto-detect)")
 }
