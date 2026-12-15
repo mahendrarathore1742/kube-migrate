@@ -10,6 +10,7 @@ import (
 
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -20,13 +21,33 @@ const nginxAnnotationPrefix = "nginx.ingress.kubernetes.io/"
 // Scanner connects to a Kubernetes cluster and discovers Ingress resources.
 type Scanner struct {
 	clientset kubernetes.Interface
+	dynClient dynamic.Interface
 	config    Config
 }
 
-// Clientset returns the underlying Kubernetes clientset for advanced queries.
+// Clientset returns the underlying concrete Kubernetes clientset when available.
 func (s *Scanner) Clientset() *kubernetes.Clientset {
 	cs, _ := s.clientset.(*kubernetes.Clientset)
 	return cs
+}
+
+// Client returns the Kubernetes client interface (works with real and fake clientsets).
+func (s *Scanner) Client() kubernetes.Interface {
+	return s.clientset
+}
+
+// Dynamic returns the Kubernetes dynamic client for inspecting CRDs (Gateways, HTTPRoutes, Traefik CRDs, etc.).
+func (s *Scanner) Dynamic() dynamic.Interface {
+	return s.dynClient
+}
+
+// NewScannerWithClients creates a Scanner backed by pre-constructed Kubernetes interfaces (primarily for testing).
+func NewScannerWithClients(cs kubernetes.Interface, dyn dynamic.Interface) *Scanner {
+	return &Scanner{
+		clientset: cs,
+		dynClient: dyn,
+		config:    loadConfig(),
+	}
 }
 
 // NewScanner creates a scanner connected to the cluster.
@@ -41,8 +62,14 @@ func NewScanner(kubeconfigPath, kubecontext string) (*Scanner, error) {
 		return nil, fmt.Errorf("creating kubernetes client: %w", err)
 	}
 
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("creating dynamic client: %w", err)
+	}
+
 	return &Scanner{
 		clientset: cs,
+		dynClient: dyn,
 		config:    loadConfig(),
 	}, nil
 }
