@@ -7,13 +7,13 @@ import (
 	"github.com/kube-migrate/kube-migrate/pkg/generator"
 	"github.com/kube-migrate/kube-migrate/pkg/migrator/gatewayapi"
 	"github.com/kube-migrate/kube-migrate/pkg/migrator/traefik"
-	"github.com/kube-migrate/kube-migrate/pkg/scanner"
 	"github.com/spf13/cobra"
 )
 
 var (
 	migrateTarget    string
 	migrateOutputDir string
+	migrateKustomize bool
 )
 
 var migrateCmd = &cobra.Command{
@@ -45,10 +45,11 @@ All generated files are valid YAML you can review before applying.`,
 func init() {
 	migrateCmd.Flags().StringVar(&migrateTarget, "target", "", "Target controller: traefik|gateway-api (or set in .kube-migrate.yaml)")
 	migrateCmd.Flags().StringVar(&migrateOutputDir, "output-dir", "./migration", "Output directory for generated files")
+	migrateCmd.Flags().BoolVar(&migrateKustomize, "kustomize", false, "Generate kustomization.yaml files for GitOps (kubectl apply -k / ArgoCD / Flux)")
 	rootCmd.AddCommand(migrateCmd)
 }
 
-func runMigrate(_ *cobra.Command) error {
+func runMigrate(cmd *cobra.Command) error {
 	if migrateTarget == "" {
 		return fmt.Errorf(`required flag(s) "target" not set (pass --target or set target in .kube-migrate.yaml)`)
 	}
@@ -56,18 +57,9 @@ func runMigrate(_ *cobra.Command) error {
 		return fmt.Errorf("invalid target %q: must be 'traefik' or 'gateway-api'", migrateTarget)
 	}
 
-	s, err := scanner.NewScanner(kubeconfig, kubecontext)
+	scanResult, err := runScanFromFlags(cmd)
 	if err != nil {
-		return fmt.Errorf("connecting to cluster: %w", err)
-	}
-
-	scanResult, err := s.ScanWithOptions(scanner.ScanOptions{
-		Namespace:           namespace,
-		IngressClass:        ingressClass,
-		ControllerNamespace: controllerNamespace,
-	})
-	if err != nil {
-		return fmt.Errorf("scanning cluster: %w", err)
+		return err
 	}
 
 	a := analyzer.NewAnalyzer(migrateTarget)
@@ -85,6 +77,10 @@ func runMigrate(_ *cobra.Command) error {
 	}
 	if err != nil {
 		return fmt.Errorf("generating migration files: %w", err)
+	}
+
+	if migrateKustomize {
+		files = append(files, generator.BuildKustomizeFiles(files)...)
 	}
 
 	gen := generator.NewOutputGenerator(migrateOutputDir)

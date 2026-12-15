@@ -21,10 +21,14 @@ func resetCmdState(t *testing.T) {
 	namespace = ""
 	ingressClass = ""
 	controllerNamespace = ""
+	fromDir = ""
+	manifestFiles = nil
 	outputFormat = "table"
 	analyzeTarget = ""
 	migrateTarget = ""
 	migrateOutputDir = "./migration"
+	migrateKustomize = false
+	rootCmd.SetIn(nil)
 	validateTarget = ""
 	validateCompare = false
 	validateOldIP = ""
@@ -195,5 +199,81 @@ func TestConfigFileIngressClassAndControllerNamespace(t *testing.T) {
 	}
 	if ingressClass != "nginx" || controllerNamespace != "custom-ctrl" {
 		t.Errorf("expected ingressClass=nginx controllerNamespace=custom-ctrl, got %q %q", ingressClass, controllerNamespace)
+	}
+}
+
+func TestOfflineFromDirAndStdinKustomizeMigrate(t *testing.T) {
+	resetCmdState(t)
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(orig)
+	})
+
+	manifestDir := filepath.Join(dir, "manifests")
+	if err := os.MkdirAll(manifestDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	ingYAML := `apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: offline-web
+  namespace: shop
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+`
+	if err := os.WriteFile(filepath.Join(manifestDir, "ing.yaml"), []byte(ingYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scan and analyze offline without kubeconfig
+	rootCmd.SetArgs([]string{"scan", "--from-dir", manifestDir, "-o", "json"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("offline scan failed: %v", err)
+	}
+
+	resetCmdState(t)
+	rootCmd.SetArgs([]string{"analyze", "--from-dir", manifestDir, "--target", "traefik"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("offline analyze failed: %v", err)
+	}
+
+	// Migrate via stdin (-f -) with --kustomize
+	resetCmdState(t)
+	outDir := filepath.Join(dir, "out-kustomize")
+	rootCmd.SetIn(strings.NewReader(ingYAML))
+	rootCmd.SetArgs([]string{"migrate", "-f", "-", "--target", "gateway-api", "--output-dir", outDir, "--kustomize"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("offline stdin migrate failed: %v", err)
+	}
+
+	for _, rel := range []string{
+		"00-migration-report.md",
+		"04-httproutes/shop-offline-web.yaml",
+		"04-httproutes/kustomization.yaml",
+		"03-gateway/kustomization.yaml",
+		"kustomization.yaml",
+	} {
+		if _, err := os.Stat(filepath.Join(outDir, rel)); err != nil {
+			t.Errorf("expected generated file %s: %v", rel, err)
+		}
 	}
 }
