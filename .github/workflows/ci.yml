@@ -50,6 +50,12 @@ jobs:
       - name: Install frontend deps
         run: cd web && npm ci
 
+      - name: Typecheck frontend
+        run: cd web && npm run typecheck
+
+      - name: Test frontend
+        run: cd web && npm test
+
       - name: Build frontend
         run: cd web && npm run build
 
@@ -62,8 +68,14 @@ jobs:
       - name: Build binary
         run: CGO_ENABLED=0 go build -o kube-migrate .
 
-      - name: Smoke test
-        run: ./kube-migrate --help
+      - name: Smoke test CLI & offline migration
+        run: |
+          ./kube-migrate --help
+          ./kube-migrate scan --from-dir ./examples -o json > /dev/null
+          ./kube-migrate analyze --from-dir ./examples --target gateway-api -o json > /dev/null
+          ./kube-migrate migrate --from-dir ./examples --target gateway-api --kustomize --output-dir /tmp/ci-gw
+          ./kube-migrate migrate --from-dir ./examples --target traefik --kustomize --output-dir /tmp/ci-tr
+          rm -rf /tmp/ci-gw /tmp/ci-tr
 
       - name: Upload coverage
         uses: actions/upload-artifact@v4

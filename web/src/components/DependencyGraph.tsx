@@ -132,7 +132,7 @@ interface SharedAnnotation {
 function findSharedAnnotations(reports: IngressReport[]): SharedAnnotation[] {
   const annotMap = new Map<string, Set<string>>();
   for (const ir of reports) {
-    for (const m of ir.mappings) {
+    for (const m of ir.mappings ?? []) {
       const key = m.originalKey;
       const existing = annotMap.get(key) || new Set();
       existing.add(`${ir.namespace}/${ir.name}`);
