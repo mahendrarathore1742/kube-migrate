@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -22,7 +23,14 @@ func resetCmdState(t *testing.T) {
 	analyzeTarget = ""
 	migrateTarget = ""
 	migrateOutputDir = "./migration"
-	for _, c := range []*cobra.Command{rootCmd, scanCmd, analyzeCmd, migrateCmd, uiCmd} {
+	validateTarget = ""
+	validateCompare = false
+	validateOldIP = ""
+	validateNewIP = ""
+	validateInsecure = false
+	validateStrict = false
+	validateTimeout = 5 * time.Second
+	for _, c := range []*cobra.Command{rootCmd, scanCmd, analyzeCmd, migrateCmd, validateCmd, uiCmd} {
 		c.Flags().VisitAll(func(f *pflag.Flag) {
 			f.Changed = false
 		})
@@ -153,5 +161,24 @@ func TestInvalidConfigFailsEarly(t *testing.T) {
 	rootCmd.SetArgs([]string{"--kubeconfig", kc, "scan"})
 	if err := rootCmd.Execute(); err == nil {
 		t.Fatal("expected error for invalid target in .kube-migrate.yaml")
+	}
+}
+
+func TestValidateCommandAndStrictMode(t *testing.T) {
+	resetCmdState(t)
+	_, kc := setupMockClusterAndCwd(t, "target: gateway-api\n")
+
+	rootCmd.SetArgs([]string{"--kubeconfig", kc, "validate", "-o", "json"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("validate without --strict failed: %v", err)
+	}
+	if validateTarget != "gateway-api" {
+		t.Errorf("expected validateTarget from config, got %q", validateTarget)
+	}
+
+	resetCmdState(t)
+	rootCmd.SetArgs([]string{"--kubeconfig", kc, "validate", "--target", "traefik", "--strict"})
+	if err := rootCmd.Execute(); err == nil {
+		t.Fatal("expected validate --strict to fail when controllers are not running")
 	}
 }
