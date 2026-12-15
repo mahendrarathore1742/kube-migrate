@@ -232,6 +232,7 @@ func (s *Server) handleMigrate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Target    string `json:"target"`
 		OutputDir string `json:"outputDir"`
+		Kustomize bool   `json:"kustomize"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
@@ -274,6 +275,10 @@ func (s *Server) handleMigrate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Migration failed: "+err.Error())
 		return
+	}
+
+	if req.Kustomize {
+		files = append(files, generator.BuildKustomizeFiles(files)...)
 	}
 
 	// Add the migration report to the response (but don't write to disk from API)
@@ -353,6 +358,10 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	if r.URL.Query().Get("kustomize") == "true" {
+		files = append(files, generator.BuildKustomizeFiles(files)...)
 	}
 
 	zipData, err := generator.CreateZip(files, report)
@@ -497,25 +506,9 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, resp)
 }
 
-// isKubernetesManifest checks if the YAML content looks like a valid
-// Kubernetes resource (contains apiVersion and kind at the top level).
-// This filters out Helm values.yaml, kustomization files, etc.
+// isKubernetesManifest delegates to generator.IsKubernetesManifest.
 func isKubernetesManifest(content string) bool {
-	hasAPIVersion := false
-	hasKind := false
-	for _, line := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "apiVersion:") {
-			hasAPIVersion = true
-		}
-		if strings.HasPrefix(trimmed, "kind:") {
-			hasKind = true
-		}
-		if hasAPIVersion && hasKind {
-			return true
-		}
-	}
-	return false
+	return generator.IsKubernetesManifest(content)
 }
 
 func writeJSON(w http.ResponseWriter, data interface{}) {

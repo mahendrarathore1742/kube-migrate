@@ -7,7 +7,6 @@ import (
 	"text/tabwriter"
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
-	"github.com/kube-migrate/kube-migrate/pkg/scanner"
 	"github.com/spf13/cobra"
 )
 
@@ -38,7 +37,7 @@ func init() {
 	rootCmd.AddCommand(analyzeCmd)
 }
 
-func runAnalyze(_ *cobra.Command) error {
+func runAnalyze(cmd *cobra.Command) error {
 	if analyzeTarget == "" {
 		return fmt.Errorf(`required flag(s) "target" not set (pass --target or set target in .kube-migrate.yaml)`)
 	}
@@ -46,18 +45,9 @@ func runAnalyze(_ *cobra.Command) error {
 		return fmt.Errorf("invalid target %q: must be 'traefik' or 'gateway-api'", analyzeTarget)
 	}
 
-	s, err := scanner.NewScanner(kubeconfig, kubecontext)
+	scanResult, err := runScanFromFlags(cmd)
 	if err != nil {
-		return fmt.Errorf("connecting to cluster: %w", err)
-	}
-
-	scanResult, err := s.ScanWithOptions(scanner.ScanOptions{
-		Namespace:           namespace,
-		IngressClass:        ingressClass,
-		ControllerNamespace: controllerNamespace,
-	})
-	if err != nil {
-		return fmt.Errorf("scanning cluster: %w", err)
+		return err
 	}
 
 	a := analyzer.NewAnalyzer(analyzeTarget)

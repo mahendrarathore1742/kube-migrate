@@ -28,19 +28,10 @@ func init() {
 	rootCmd.AddCommand(scanCmd)
 }
 
-func runScan(_ *cobra.Command) error {
-	s, err := scanner.NewScanner(kubeconfig, kubecontext)
+func runScan(cmd *cobra.Command) error {
+	result, err := runScanFromFlags(cmd)
 	if err != nil {
-		return fmt.Errorf("connecting to cluster: %w", err)
-	}
-
-	result, err := s.ScanWithOptions(scanner.ScanOptions{
-		Namespace:           namespace,
-		IngressClass:        ingressClass,
-		ControllerNamespace: controllerNamespace,
-	})
-	if err != nil {
-		return fmt.Errorf("scanning cluster: %w", err)
+		return err
 	}
 
 	switch outputFormat {

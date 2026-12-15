@@ -16,6 +16,8 @@ type Config struct {
 	Namespace           string   `yaml:"namespace" json:"namespace"`
 	IngressClass        string   `yaml:"ingressClass" json:"ingressClass"`
 	ControllerNamespace string   `yaml:"controllerNamespace" json:"controllerNamespace"`
+	FromDir             string   `yaml:"fromDir" json:"fromDir"`
+	Kustomize           bool     `yaml:"kustomize" json:"kustomize"`
 	IgnoreAnnotations   []string `yaml:"ignoreAnnotations" json:"ignoreAnnotations"`
 }
 

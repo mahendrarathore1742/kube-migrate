@@ -14,6 +14,8 @@ var (
 	namespace           string
 	ingressClass        string
 	controllerNamespace string
+	fromDir             string
+	manifestFiles       []string
 	outputFormat        string
 )
 
@@ -62,6 +64,14 @@ func applyConfigDefaults(cmd *cobra.Command) error {
 	if !cmd.Flags().Changed("controller-namespace") && cfg.ControllerNamespace != "" {
 		controllerNamespace = cfg.ControllerNamespace
 	}
+	if !cmd.Flags().Changed("from-dir") && cfg.FromDir != "" {
+		fromDir = cfg.FromDir
+	}
+	if f := cmd.Flags().Lookup("kustomize"); f != nil && !f.Changed && cfg.Kustomize {
+		if err := f.Value.Set("true"); err != nil {
+			return err
+		}
+	}
 	if f := cmd.Flags().Lookup("target"); f != nil && !f.Changed && cfg.Target != "" {
 		if err := f.Value.Set(cfg.Target); err != nil {
 			return err
@@ -88,4 +98,41 @@ func init() {
 	rootCmd.PersistentFlags().StringVarP(&namespace, "namespace", "n", "", "Namespace to scan (default: all namespaces)")
 	rootCmd.PersistentFlags().StringVar(&ingressClass, "ingress-class", "", "Filter Ingresses by ingressClassName or kubernetes.io/ingress.class (default: all)")
 	rootCmd.PersistentFlags().StringVar(&controllerNamespace, "controller-namespace", "", "Override namespace to inspect for source ingress controller (default: auto-detect)")
+	rootCmd.PersistentFlags().StringVar(&fromDir, "from-dir", "", "Scan local YAML/Helm manifest directory instead of connecting to a cluster")
+	rootCmd.PersistentFlags().StringSliceVarP(&manifestFiles, "file", "f", nil, "Scan local Kubernetes manifest file(s) or '-' for stdin instead of a live cluster")
+}
+
+func runScanFromFlags(cmd *cobra.Command) (*scanner.ScanResult, error) {
+	opts := scanner.ScanOptions{
+		Namespace:           namespace,
+		IngressClass:        ingressClass,
+		ControllerNamespace: controllerNamespace,
+	}
+
+	var inputs []string
+	if fromDir != "" {
+		inputs = append(inputs, fromDir)
+	}
+	for _, f := range manifestFiles {
+		if f != "" {
+			inputs = append(inputs, f)
+		}
+	}
+	if len(inputs) > 0 {
+		result, err := scanner.ScanManifests(inputs, cmd.InOrStdin(), opts)
+		if err != nil {
+			return nil, fmt.Errorf("scanning manifests: %w", err)
+		}
+		return result, nil
+	}
+
+	s, err := scanner.NewScanner(kubeconfig, kubecontext)
+	if err != nil {
+		return nil, fmt.Errorf("connecting to cluster: %w", err)
+	}
+	result, err := s.ScanWithOptions(opts)
+	if err != nil {
+		return nil, fmt.Errorf("scanning cluster: %w", err)
+	}
+	return result, nil
 }
