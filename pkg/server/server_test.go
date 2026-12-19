@@ -4,15 +4,18 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/kube-migrate/kube-migrate/pkg/analyzer"
+	"github.com/kube-migrate/kube-migrate/pkg/generator"
 )
 
 func TestIsKubernetesManifest(t *testing.T) {
@@ -730,5 +733,244 @@ func TestHandleAnalyzeEmptyClusterReturnsEmptyArray(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), `"ingressReports":null`) {
 		t.Errorf("ingressReports must encode as [] not null: %s", w.Body.String())
+	}
+}
+
+func TestServerHandlerFullPipeline(t *testing.T) {
+	kc := setupMockKubeServer(t, true, true, false)
+	srv := NewServer(kc, "", 8080)
+	srv.cors = true
+	srv.authToken = "tok-123"
+
+	h, err := srv.handler()
+	if err != nil {
+		t.Fatalf("srv.handler() failed: %v", err)
+	}
+
+	// Root & SPA fallback serve embedded UI without auth
+	for _, route := range []string{"/", "/analyze", "/missing-route"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", route, nil))
+		if w.Code != http.StatusOK {
+			t.Errorf("GET %s = %d, want 200", route, w.Code)
+		}
+		if !strings.Contains(w.Body.String(), "kube-migrate") {
+			t.Errorf("GET %s unexpected HTML: %s", route, w.Body.String())
+		}
+	}
+
+	// Preflight CORS OPTIONS reaches corsMiddleware before authMiddleware
+	optReq := httptest.NewRequest("OPTIONS", "/api/scan", nil)
+	optReq.Header.Set("Origin", "http://localhost:5173")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, optReq)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS /api/scan = %d, want 204", w.Code)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+		t.Errorf("Access-Control-Allow-Origin = %q, want http://localhost:5173", got)
+	}
+
+	// Unauthenticated API request blocked with 401
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/scan", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/scan = %d, want 401", w.Code)
+	}
+
+	// Authenticated API request passes middleware stack (logging, bodySize, cors, auth)
+	authReq := httptest.NewRequest("POST", "/api/scan", nil)
+	authReq.Header.Set("Origin", "http://localhost:5173")
+	authReq.Header.Set("Authorization", "Bearer tok-123")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, authReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("authenticated /api/scan = %d, body = %s", w.Code, w.Body.String())
+	}
+}
+
+func TestServerMigrateAndDownloadKustomize(t *testing.T) {
+	kc := setupMockKubeServer(t, true, false, false)
+	srv := NewServer(kc, "", 8080)
+
+	w := httptest.NewRecorder()
+	srv.handleMigrate(w, httptest.NewRequest("POST", "/api/migrate", strings.NewReader(`{"target":"gateway-api","kustomize":true}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleMigrate = %d, body = %s", w.Code, w.Body.String())
+	}
+	var migResp struct {
+		Files []generator.GeneratedFile `json:"files"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &migResp); err != nil {
+		t.Fatal(err)
+	}
+	var foundRoot bool
+	for _, f := range migResp.Files {
+		if f.RelPath == "kustomization.yaml" {
+			foundRoot = true
+		}
+	}
+	if !foundRoot {
+		t.Errorf("expected kustomization.yaml in migrate response")
+	}
+
+	w = httptest.NewRecorder()
+	srv.handleDownload(w, httptest.NewRequest("GET", "/api/download?target=traefik&kustomize=true", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleDownload = %d", w.Code)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hasKust bool
+	for _, f := range zr.File {
+		if f.Name == "kustomization.yaml" {
+			hasKust = true
+		}
+	}
+	if !hasKust {
+		t.Errorf("expected kustomization.yaml in downloaded ZIP")
+	}
+}
+
+func TestHandleApplyWithCommandRunner(t *testing.T) {
+	kc := setupMockKubeServer(t, true, true, false)
+	srv := NewServer(kc, "mock", 8080)
+
+	var gotName string
+	var gotArgs []string
+	srv.runCommand = func(name string, args ...string) ([]byte, error) {
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		return []byte("httproute.gateway.networking.k8s.io/web configured (dry run)\n"), nil
+	}
+
+	w := httptest.NewRecorder()
+	srv.handleApply(w, httptest.NewRequest("POST", "/api/apply", strings.NewReader(`{"target":"gateway-api","category":"httproute","dryRun":true}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleApply = %d, body = %s", w.Code, w.Body.String())
+	}
+	if gotName != "kubectl" {
+		t.Fatalf("expected kubectl binary, got %q", gotName)
+	}
+	if len(gotArgs) < 7 || !reflect.DeepEqual(gotArgs[:5], []string{"--context", "mock", "--kubeconfig", kc, "apply"}) || gotArgs[len(gotArgs)-1] != "--dry-run=client" {
+		t.Errorf("unexpected kubectl args: %v", gotArgs)
+	}
+
+	var resp struct {
+		Success bool     `json:"success"`
+		DryRun  bool     `json:"dryRun"`
+		Applied []string `json:"applied"`
+		Output  string   `json:"output"`
+		Error   string   `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Success || !resp.DryRun || len(resp.Applied) == 0 || resp.Error != "" {
+		t.Errorf("unexpected dry-run apply response: %+v", resp)
+	}
+
+	// Simulate kubectl apply failure
+	srv.runCommand = func(name string, args ...string) ([]byte, error) {
+		return []byte("error: forbidden"), errors.New("exit status 1")
+	}
+	w = httptest.NewRecorder()
+	srv.handleApply(w, httptest.NewRequest("POST", "/api/apply", strings.NewReader(`{"target":"gateway-api","category":"httproute","dryRun":false}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("handleApply error path HTTP code = %d", w.Code)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Success || resp.Error == "" || !strings.Contains(resp.Output, "forbidden") {
+		t.Errorf("expected failure details in response, got %+v", resp)
+	}
+}
+
+func TestHandlerMethodValidationAndErrors(t *testing.T) {
+	kc := setupMockKubeServer(t, false, false, true)
+	srv := NewServer(kc, "", 8080)
+
+	methodCases := []struct {
+		method string
+		fn     func(http.ResponseWriter, *http.Request)
+		path   string
+	}{
+		{"PUT", srv.handleScan, "/api/scan"},
+		{"GET", srv.handleAnalyze, "/api/analyze"},
+		{"GET", srv.handleMigrate, "/api/migrate"},
+		{"GET", srv.handleValidate, "/api/validate"},
+		{"GET", srv.handleApply, "/api/apply"},
+	}
+	for _, tc := range methodCases {
+		w := httptest.NewRecorder()
+		tc.fn(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s = %d, want 405", tc.method, tc.path, w.Code)
+		}
+	}
+
+	badBodyCases := []struct {
+		fn   func(http.ResponseWriter, *http.Request)
+		path string
+		body string
+	}{
+		{srv.handleAnalyze, "/api/analyze", "{"},
+		{srv.handleAnalyze, "/api/analyze", `{"target":"bad"}`},
+		{srv.handleMigrate, "/api/migrate", "{"},
+		{srv.handleMigrate, "/api/migrate", `{"target":"bad"}`},
+		{srv.handleValidate, "/api/validate", "{"},
+		{srv.handleApply, "/api/apply", "{"},
+		{srv.handleApply, "/api/apply", `{"target":"traefik"}`},
+	}
+	for _, tc := range badBodyCases {
+		w := httptest.NewRecorder()
+		tc.fn(w, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("POST %s body=%s -> %d, want 400", tc.path, tc.body, w.Code)
+		}
+	}
+
+	// /api/download missing/invalid target -> 400
+	w := httptest.NewRecorder()
+	srv.handleDownload(w, httptest.NewRequest("GET", "/api/download", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("GET /api/download = %d, want 400", w.Code)
+	}
+	w = httptest.NewRecorder()
+	srv.handleDownload(w, httptest.NewRequest("GET", "/api/download?target=unknown", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("GET /api/download?target=unknown = %d, want 400", w.Code)
+	}
+
+	// Unknown apply target returns success=false JSON
+	w = httptest.NewRecorder()
+	srv.handleApply(w, httptest.NewRequest("POST", "/api/apply", strings.NewReader(`{"target":"unknown","category":"ingress"}`)))
+	if !strings.Contains(w.Body.String(), `"success":false`) {
+		t.Errorf("expected success:false for unknown apply target, got %s", w.Body.String())
+	}
+
+	// Invalid kubeconfig errors across endpoints
+	badSrv := NewServer(filepath.Join(t.TempDir(), "missing-kubeconfig"), "", 8080)
+	for _, ep := range []struct {
+		name string
+		req  *http.Request
+		fn   func(http.ResponseWriter, *http.Request)
+		code int
+	}{
+		{"scan", httptest.NewRequest("POST", "/api/scan", nil), badSrv.handleScan, http.StatusInternalServerError},
+		{"analyze", httptest.NewRequest("POST", "/api/analyze", strings.NewReader(`{"target":"traefik"}`)), badSrv.handleAnalyze, http.StatusInternalServerError},
+		{"migrate", httptest.NewRequest("POST", "/api/migrate", strings.NewReader(`{"target":"traefik"}`)), badSrv.handleMigrate, http.StatusInternalServerError},
+		{"validate", httptest.NewRequest("POST", "/api/validate", strings.NewReader(`{"target":"traefik"}`)), badSrv.handleValidate, http.StatusInternalServerError},
+		{"download", httptest.NewRequest("GET", "/api/download?target=traefik", nil), badSrv.handleDownload, http.StatusInternalServerError},
+		{"apply", httptest.NewRequest("POST", "/api/apply", strings.NewReader(`{"target":"traefik","category":"ingress"}`)), badSrv.handleApply, http.StatusOK},
+	} {
+		w := httptest.NewRecorder()
+		ep.fn(w, ep.req)
+		if w.Code != ep.code {
+			t.Errorf("bad kubeconfig %s = %d, want %d", ep.name, w.Code, ep.code)
+		}
 	}
 }

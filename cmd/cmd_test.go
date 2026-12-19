@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kube-migrate/kube-migrate/pkg/validator"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -275,5 +276,98 @@ spec:
 		if _, err := os.Stat(filepath.Join(outDir, rel)); err != nil {
 			t.Errorf("expected generated file %s: %v", rel, err)
 		}
+	}
+}
+
+func TestGlobalConfigMapTableOutputsAndParityPrint(t *testing.T) {
+	resetCmdState(t)
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+
+	cmManifest := `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ingress-nginx-controller
+  namespace: ingress-nginx
+data:
+  use-forwarded-headers: "true"
+  proxy-real-ip-cidr: "10.0.0.0/8"
+  http-snippet: "map $http_x $y { default 0; }"
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cm-web
+  namespace: default
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+    nginx.ingress.kubernetes.io/lua-resty-waf: "active"
+spec:
+  rules:
+    - host: cm.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 80
+`
+	manifestFile := filepath.Join(dir, "bundle.yaml")
+	if err := os.WriteFile(manifestFile, []byte(cmManifest), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Table scan + analyze output exercising GlobalConfigMap table formatting
+	rootCmd.SetArgs([]string{"scan", "-f", manifestFile})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("table scan failed: %v", err)
+	}
+
+	resetCmdState(t)
+	rootCmd.SetArgs([]string{"analyze", "-f", manifestFile, "--target", "gateway-api"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("table analyze failed: %v", err)
+	}
+
+	// Exercise printValidationResult with parity probes and next steps
+	if icon := statusIcon("pass"); icon != "✅" {
+		t.Errorf("statusIcon(pass) = %q", icon)
+	}
+	if icon := statusIcon("fail"); icon != "❌" {
+		t.Errorf("statusIcon(fail) = %q", icon)
+	}
+	if icon := statusIcon("skip"); icon != "⏭️" {
+		t.Errorf("statusIcon(skip) = %q", icon)
+	}
+
+	err = printValidationResult(&validator.ValidationResult{
+		Target:        "gateway-api",
+		Phase:         "migrating",
+		NginxRunning:  true,
+		NginxAddress:  "1.2.3.4",
+		TargetRunning: true,
+		TargetAddress: "5.6.7.8",
+		Checks: []validator.Check{
+			{Name: "NGINX Controller", Status: "pass", Detail: "Running"},
+			{Name: "HTTP Parity", Status: "fail", Detail: "Mismatch on /api"},
+		},
+		ParityResults: []validator.ParityResult{
+			{Scheme: "https", Host: "cm.example.com", Path: "/", OldStatus: 200, NewStatus: 200, Status: "pass", Detail: "Matched HTTP 200"},
+		},
+		NextSteps: []string{"Investigate /api mismatch", "Cut over DNS"},
+	})
+	if err != nil {
+		t.Fatalf("printValidationResult failed: %v", err)
 	}
 }

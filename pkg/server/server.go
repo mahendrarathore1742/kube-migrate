@@ -32,6 +32,7 @@ type Server struct {
 	port        int
 	cors        bool
 	authToken   string
+	runCommand  func(name string, args ...string) ([]byte, error)
 }
 
 // NewServer creates a new HTTP server.
@@ -42,11 +43,13 @@ func NewServer(kubeconfig, kubecontext string, port int) *Server {
 		port:        port,
 		cors:        os.Getenv("KUBE_MIGRATE_CORS") == "1",
 		authToken:   os.Getenv("KUBE_MIGRATE_TOKEN"),
+		runCommand: func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).CombinedOutput()
+		},
 	}
 }
 
-// Start starts the HTTP server with graceful shutdown.
-func (s *Server) Start() error {
+func (s *Server) handler() (http.Handler, error) {
 	mux := http.NewServeMux()
 
 	// API routes with authentication
@@ -64,7 +67,7 @@ func (s *Server) Start() error {
 	// Serve embedded UI with SPA fallback (no auth required for UI)
 	distFS, err := fs.Sub(uiFS, "dist")
 	if err != nil {
-		return fmt.Errorf("embedding UI: %w", err)
+		return nil, fmt.Errorf("embedding UI: %w", err)
 	}
 	mux.Handle("/", spaHandler(http.FS(distFS)))
 
@@ -75,6 +78,15 @@ func (s *Server) Start() error {
 	}
 	handler = loggingMiddleware(handler)
 	handler = bodySizeMiddleware(handler)
+	return handler, nil
+}
+
+// Start starts the HTTP server with graceful shutdown.
+func (s *Server) Start() error {
+	handler, err := s.handler()
+	if err != nil {
+		return err
+	}
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", s.port),
@@ -189,11 +201,6 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
-	if req.Target != "traefik" && req.Target != "gateway-api" {
-		writeError(w, http.StatusBadRequest, "Target must be 'traefik' or 'gateway-api'")
 		return
 	}
 
@@ -490,8 +497,13 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		args = append([]string{"--context", s.kubecontext}, args...)
 	}
 
-	cmd := exec.Command("kubectl", args...)
-	output, cmdErr := cmd.CombinedOutput()
+	run := s.runCommand
+	if run == nil {
+		run = func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).CombinedOutput()
+		}
+	}
+	output, cmdErr := run("kubectl", args...)
 
 	resp := map[string]interface{}{
 		"success": cmdErr == nil,
